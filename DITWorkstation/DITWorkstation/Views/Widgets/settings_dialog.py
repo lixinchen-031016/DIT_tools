@@ -886,24 +886,39 @@ class SettingsDialog(QDialog):
                 return
 
         # 关闭连接池后移动数据库文件（含 WAL/SHM）
+        db_service = get_db_service()
         try:
-            get_db_service().close_all()
+            db_service.close_all()
         except Exception as e:
             logger.warning(f"关闭数据库连接失败: {e}")
-        moved = 0
+        moved_paths = []
+        source_paths = []
         for suffix in ("", "-wal", "-shm"):
             src = current / f"{config.db_name}{suffix}"
             if src.exists():
-                try:
-                    shutil.move(str(src), str(new_dir / src.name))
-                    moved += 1
-                except OSError as e:
-                    logger.warning(f"移动数据库文件失败 {src}: {e}")
-        if moved == 0:
+                source_paths.append((src, new_dir / src.name))
+        if not source_paths:
             QMessageBox.warning(self, "提示", "未找到数据库文件，无法移动。")
+            return
+        try:
+            for src, destination in source_paths:
+                if destination.exists():
+                    raise FileExistsError(f"目标文件已存在: {destination}")
+                shutil.move(str(src), str(destination))
+                moved_paths.append((src, destination))
+        except OSError as e:
+            for src, destination in reversed(moved_paths):
+                try:
+                    shutil.move(str(destination), str(src))
+                except OSError as rollback_error:
+                    logger.error(
+                        f"回滚数据库移动失败 {destination} -> {src}: {rollback_error}"
+                    )
+            QMessageBox.critical(self, "数据库移动失败", str(e))
             return
 
         config.db_dir = new_dir
+        db_service.db_path = new_dir / config.db_name
         save_app_settings(db_dir=str(new_dir))
         self._refresh_states()
         reply = QMessageBox.question(

@@ -101,7 +101,7 @@ class BackupService:
         algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
     ) -> BackupJob:
         """创建备份作业"""
-        job_id = str(uuid.uuid4())[:8]
+        job_id = str(uuid.uuid4())
         files = self.scan_source(source_path)
         total_bytes = sum(f["size"] for f in files)
 
@@ -311,7 +311,7 @@ class BackupService:
                 except ValueError:
                     algo = ChecksumAlgorithm.XXHASH64
                 try:
-                    cached = self.checksum_service.compute_file_checksum(
+                    cached = self.checksum_service.compute_file_checksum_fresh(
                         str(dest_path), algo, cancel_check=cancel_check
                     )
                 except InterruptedError:

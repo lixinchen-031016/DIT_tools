@@ -69,6 +69,7 @@ class DatabaseService:
         # 线程级连接池：每个线程复用同一连接，避免高频操作反复建连 + 重复设置 PRAGMA
         self._conns: dict = {}
         self._conns_lock = threading.Lock()
+        self._transaction_local = threading.local()
         self._had_existing_db = (
             self.db_path.exists() and self.db_path.stat().st_size > 0
         )
@@ -144,21 +145,44 @@ class DatabaseService:
         try:
             yield conn
         finally:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+            if getattr(self._transaction_local, "depth", 0) == 0:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
 
     @contextmanager
     def _transaction(self):
-        """事务上下文管理器：自动提交/回滚（复用连接，不关闭）。"""
+        """事务上下文管理器，支持同线程嵌套事务（复用连接，不关闭）。"""
         conn = self._get_conn()
+        depth = getattr(self._transaction_local, "depth", 0)
+        savepoint = f"dit_sp_{depth}"
+        if depth == 0:
+            conn.execute("BEGIN")
+        else:
+            conn.execute(f"SAVEPOINT {savepoint}")
+        self._transaction_local.depth = depth + 1
         try:
             yield conn
-            conn.commit()
+            if depth == 0:
+                conn.commit()
+            else:
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         except Exception:
-            conn.rollback()
+            if depth == 0:
+                conn.rollback()
+            else:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
             raise
+        finally:
+            self._transaction_local.depth = depth
+
+    @contextmanager
+    def transaction(self):
+        """为跨仓储操作提供原子事务，仓储内事务会作为 savepoint 嵌套。"""
+        with self._transaction() as conn:
+            yield conn
 
     def _init_db(self):
         """初始化数据库表"""

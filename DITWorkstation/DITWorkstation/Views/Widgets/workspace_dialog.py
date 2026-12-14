@@ -125,7 +125,7 @@ class WorkspaceDialog(QDialog):
                     from uuid import uuid4
 
                     self._saved_workspace = Workspace(
-                        workspace_id=str(uuid4())[:8],
+                        workspace_id=str(uuid4()),
                         name=name,
                         path=path,
                         description=description,

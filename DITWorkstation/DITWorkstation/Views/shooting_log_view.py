@@ -500,7 +500,7 @@ class ShootingLogView(RefreshOnShowView):
                 return
 
         log = ShootingLog(
-            log_id=str(uuid.uuid4())[:8],
+            log_id=str(uuid.uuid4()),
             project_id=self.current_project.project_id,
             scene=scene,
             shot=shot,

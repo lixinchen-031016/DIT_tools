@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import QDateTime, Qt, Signal, Slot
+from PySide6.QtCore import QDateTime, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -88,10 +88,15 @@ class MediaImportView(RefreshOnShowView):
         self.task_vm.finished.connect(self._on_import_finished)
         self.task_vm.error.connect(self._on_import_error)
         self.task_vm.progress.connect(self._on_progress)
+        self._scan_vm = TaskViewModel(self, task_store=self.db_service)
+        self._scan_vm.finished.connect(self._on_scan_finished)
+        self._scan_vm.error.connect(self._on_scan_error)
         self._cancel_requested = False
         # 扫描得到的全部文件（含 stat 信息），时间筛选时在此列表上过滤，
         # 避免每次调整时间范围都重新扫描存储卡。
         self._all_scanned_files: list[Path] = []
+        self._scan_metadata: dict[str, tuple[int, float]] = {}
+        self._display_generation = 0
         self.thumbnail_service = get_thumbnail_service()
         self._preview_key = ""  # 当前预览的缓存键
         self._setup_ui()
@@ -178,11 +183,11 @@ class MediaImportView(RefreshOnShowView):
 
         scan_row.addStretch()
         # 扫描：导入流程的辅助动作 → 次按钮（§7.1；主操作是「开始导入」）
-        scan_btn = QPushButton("扫描")
-        scan_btn.setToolTip("扫描源目录中的媒体文件")
-        scan_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
-        scan_btn.clicked.connect(self._scan_folder)
-        scan_row.addWidget(scan_btn)
+        self.scan_btn = QPushButton("扫描")
+        self.scan_btn.setToolTip("扫描源目录中的媒体文件")
+        self.scan_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
+        self.scan_btn.clicked.connect(self._scan_folder)
+        scan_row.addWidget(self.scan_btn)
         source_layout.addLayout(scan_row)
 
         # 按时间筛选：影视拍摄常跨多天，用户可能只想导入某天的素材。
@@ -799,36 +804,61 @@ class MediaImportView(RefreshOnShowView):
             QMessageBox.warning(self, "提示", "请先选择要导入的文件夹")
             return
 
-        try:
-            files = self.import_service.scan_media_folder(
-                folder,
-                recursive=self.recursive_check.isChecked(),
-                include_images=self.include_images.isChecked(),
-                include_videos=self.include_videos.isChecked(),
-                include_raw=self.include_raw.isChecked(),
-            )
-            # 保存全量列表，时间筛选时在此列表上过滤，无需重新扫描
-            self._all_scanned_files = files
-            self._apply_time_filter()
-            total_size = sum(f.stat().st_size for f in files if f.exists())
-            self.status_banner.set_status(
-                "success",
-                f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}",
-            )
-            self._log(
-                f"扫描完成: 发现 {len(files)} 个媒体文件, 总大小 {format_size(total_size)}"
-            )
-        except Exception as e:
-            import traceback
+        if self._scan_vm.is_running():
+            return
+        self.scan_btn.setEnabled(False)
+        self.status_banner.set_status("info", "正在扫描源目录…")
+        self._scan_vm.start(
+            self._scan_media_folder,
+            folder,
+            self.recursive_check.isChecked(),
+            self.include_images.isChecked(),
+            self.include_videos.isChecked(),
+            self.include_raw.isChecked(),
+            task_name="扫描媒体目录",
+        )
 
-            self.status_banner.set_status("error", f"扫描失败: {e}")
-            show_error(
-                title="扫描错误",
-                description=str(e),
-                details=traceback.format_exc(),
-                parent=self,
-            )
-            self._log(f"扫描失败: {e}")
+    def _scan_media_folder(self, folder, recursive, include_images, include_videos, include_raw):
+        files = self.import_service.scan_media_folder(
+            folder,
+            recursive=recursive,
+            include_images=include_images,
+            include_videos=include_videos,
+            include_raw=include_raw,
+        )
+        metadata = {}
+        total_size = 0
+        available_files = []
+        for file_path in files:
+            try:
+                stat = file_path.stat()
+            except OSError:
+                continue
+            metadata[str(file_path)] = (stat.st_size, stat.st_mtime)
+            total_size += stat.st_size
+            available_files.append(file_path)
+        return available_files, metadata, total_size
+
+    @Slot(object)
+    def _on_scan_finished(self, result):
+        files, self._scan_metadata, total_size = result
+        self.scan_btn.setEnabled(True)
+        self._all_scanned_files = files
+        self._apply_time_filter()
+        self.status_banner.set_status(
+            "success",
+            f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}",
+        )
+        self._log(
+            f"扫描完成: 发现 {len(files)} 个媒体文件, 总大小 {format_size(total_size)}"
+        )
+
+    @Slot(str)
+    def _on_scan_error(self, error):
+        self.scan_btn.setEnabled(True)
+        self.status_banner.set_status("error", f"扫描失败: {error}")
+        show_error(title="扫描错误", description=error, details=error, parent=self)
+        self._log(f"扫描失败: {error}")
 
     def _on_time_filter_toggled(self, checked: bool):
         """启用/禁用时间筛选控件，并立即应用筛选"""
@@ -865,12 +895,12 @@ class MediaImportView(RefreshOnShowView):
             end = cast(datetime, self.end_time_edit.dateTime().toPython())
             filtered = []
             for f in self._all_scanned_files:
-                try:
-                    mtime = datetime.fromtimestamp(f.stat().st_mtime)
-                    if start <= mtime <= end:
-                        filtered.append(f)
-                except Exception:
-                    # stat 失败的文件保留，避免遗漏
+                metadata = self._scan_metadata.get(str(f))
+                if metadata is None:
+                    filtered.append(f)
+                    continue
+                mtime = datetime.fromtimestamp(metadata[1])
+                if start <= mtime <= end:
                     filtered.append(f)
             self._display_files(filtered)
             self.files_label.setText(
@@ -884,47 +914,67 @@ class MediaImportView(RefreshOnShowView):
         self._update_selected_label()
 
     def _display_files(self, files):
-        # 排序开启时先禁用，填充完再恢复，避免 setItem 过程中表格自动重排
+        self._display_generation += 1
+        generation = self._display_generation
+        type_map = {
+            "image": "🖼️ 图片",
+            "video": "🎬 视频",
+            "raw": "📷 RAW",
+            "audio": "🎵 音频",
+            "other": "📄 其他",
+        }
+        rows = []
+        for file_path in files:
+            metadata = self._scan_metadata.get(str(file_path))
+            if metadata is None:
+                continue
+            size, mtime = metadata
+            asset_type = self.import_service.classify_media_type(str(file_path))
+            rows.append(
+                (
+                    file_path,
+                    size,
+                    mtime,
+                    type_map.get(asset_type.value, asset_type.value),
+                )
+            )
+
         self.files_table.setSortingEnabled(False)
         self.files_table.blockSignals(True)
-        try:
-            self.files_table.setRowCount(len(files))
-            sync_empty_state(self.files_table)
-            for i, f in enumerate(files):
-                stat = f.stat()
-                # 勾选列：默认全部勾选；UserRole 存完整路径，排序后仍可定位
+        self.files_table.setRowCount(len(rows))
+        sync_empty_state(self.files_table)
+
+        def add_chunk(start):
+            if generation != self._display_generation:
+                return
+            end = min(start + 200, len(rows))
+            for row, (file_path, size, mtime, type_label) in enumerate(
+                rows[start:end], start=start
+            ):
                 check_item = QTableWidgetItem()
                 check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
                 check_item.setCheckState(Qt.Checked)
-                check_item.setData(Qt.UserRole, str(f))
-                self.files_table.setItem(i, 0, check_item)
-                self.files_table.setItem(i, 1, QTableWidgetItem(f.name))
-                asset_type = self.import_service.classify_media_type(str(f))
-                type_map = {
-                    "image": "🖼️ 图片",
-                    "video": "🎬 视频",
-                    "raw": "📷 RAW",
-                    "audio": "🎵 音频",
-                    "other": "📄 其他",
-                }
-                self.files_table.setItem(
-                    i,
-                    2,
-                    QTableWidgetItem(type_map.get(asset_type.value, asset_type.value)),
+                check_item.setData(Qt.UserRole, str(file_path))
+                self.files_table.setItem(row, 0, check_item)
+                self.files_table.setItem(row, 1, QTableWidgetItem(file_path.name))
+                self.files_table.setItem(row, 2, QTableWidgetItem(type_label))
+                self.files_table.setItem(row, 3, QTableWidgetItem(format_size(size)))
+                mtime_item = QTableWidgetItem(
+                    datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
                 )
+                mtime_item.setData(Qt.UserRole, mtime)
+                self.files_table.setItem(row, 4, mtime_item)
                 self.files_table.setItem(
-                    i, 3, QTableWidgetItem(format_size(stat.st_size))
+                    row, 5, QTableWidgetItem(str(file_path.parent))
                 )
-                # 修改时间列（存储 timestamp 供排序，显示友好格式）
-                mtime = datetime.fromtimestamp(stat.st_mtime)
-                mtime_item = QTableWidgetItem(mtime.strftime("%Y-%m-%d %H:%M"))
-                mtime_item.setData(Qt.UserRole, stat.st_mtime)
-                self.files_table.setItem(i, 4, mtime_item)
-                self.files_table.setItem(i, 5, QTableWidgetItem(str(f.parent)))
-        finally:
+            if end < len(rows):
+                QTimer.singleShot(0, lambda: add_chunk(end))
+                return
             self.files_table.blockSignals(False)
-        self.files_table.setSortingEnabled(True)
-        self._update_selected_label()
+            self.files_table.setSortingEnabled(True)
+            self._update_selected_label()
+
+        add_chunk(0)
 
     def _selected_files(self) -> list:
         """返回勾选的文件路径列表（按当前表格顺序）。"""
@@ -1239,8 +1289,8 @@ class MediaImportView(RefreshOnShowView):
                 main_window = self.window()
                 backup_idx = get_nav_index("backup")
                 # 目标页未激活时 get_nav_index 返回 None，禁止传给 setCurrentRow
-                if hasattr(main_window, "nav_list") and backup_idx is not None:
-                    main_window.nav_list.setCurrentRow(backup_idx)
+                if hasattr(main_window, "_select_stack_index") and backup_idx is not None:
+                    main_window._select_stack_index(backup_idx)
             except Exception as e:
                 logger.warning(f"跳转备份视图失败: {e}")
 

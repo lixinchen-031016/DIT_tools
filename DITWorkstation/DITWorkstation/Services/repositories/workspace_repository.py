@@ -16,7 +16,7 @@ class WorkspaceRepository(BaseRepository):
 
     def create(self, name: str, path: str = "", description: str = "") -> Workspace:
         workspace = Workspace(
-            workspace_id=str(uuid.uuid4())[:8],
+            workspace_id=str(uuid.uuid4()),
             name=name,
             path=path,
             description=description,

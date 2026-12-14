@@ -20,7 +20,7 @@ from DITWorkstation.App.navigation import get_nav_index
 from DITWorkstation.App.version import APP_VERSION
 from DITWorkstation.Utils import apply_saved_config, get_db_service, logger
 
-apply_saved_config()
+_settings_recovery_path = apply_saved_config()
 
 # 视图模块（保持模块级导入：UI 测试通过 monkeypatch app_main.MainWindow 等名称）
 from DITWorkstation.Views.first_run_wizard import maybe_show_wizard
@@ -135,10 +135,8 @@ def main():
     # 确保必要目录存在
     config.ensure_dirs()
 
-    # 恢复上次保存的应用设置（备份默认验证、存储卡自动识别等）
-    # 主题已在模块导入阶段按配置应用（见文件头部注释）；此处再次调用仅用于
-    # 获取 recovered_settings_path 以便提示用户设置文件损坏。
-    recovered_settings_path = apply_saved_config()
+    # 设置已在模块导入阶段应用；保留首次读取时的损坏恢复提示。
+    recovered_settings_path = _settings_recovery_path
 
     # 个人模式启动兼容：确保 default 工作区拥有合法物理路径
     # （旧库或个人模式首启前，default 工作区 path 可能仍为空字符串，
@@ -193,7 +191,10 @@ def main():
         # 目标页在当前模式下未激活时 get_nav_index 返回 None，禁止直接传给 setCurrentRow
         import_idx = get_nav_index("import")
         if import_idx is not None:
-            window.nav_list.setCurrentRow(import_idx)
+            if hasattr(window, "_select_stack_index"):
+                window._select_stack_index(import_idx)
+            else:
+                window.nav_list.setCurrentRow(import_idx)
 
     sys.exit(app.exec())
 

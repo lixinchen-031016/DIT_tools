@@ -81,6 +81,10 @@ class BackupView(RefreshOnShowView):
         self.task_vm.file_completed.connect(self._on_file_completed)
         self.task_vm.finished.connect(self._on_task_finished)
         self.task_vm.error.connect(self._on_task_error)
+        self._post_backup_vm = TaskViewModel(self, task_store=self.db_service)
+        self._post_backup_vm.finished.connect(self._on_post_backup_finished)
+        self._post_backup_vm.error.connect(self._on_post_backup_error)
+        self._post_backup_job = None
         self._task_kind = None
         # 本次备份关联的项目（在 _start_backup 时锁定，_on_finished 时用于自动导入）
         self._backup_project_id: str | None = None
@@ -1148,9 +1152,9 @@ class BackupView(RefreshOnShowView):
         self.status_label.setText(f"MHL 校验完成: {result.summary()}")
         if result.cancelled:
             self.status_banner.set_status("warning", "MHL 校验已取消")
-        elif result.mismatched or result.missing:
+        elif result.mismatched or result.missing or result.skipped:
             self.status_banner.set_status(
-                "error", f"MHL 校验发现问题: {result.summary()}"
+                "warning", f"MHL 校验发现未校验条目: {result.summary()}"
             )
         else:
             self.status_banner.set_status(
@@ -1189,6 +1193,7 @@ class BackupView(RefreshOnShowView):
 
     def _cancel_backup(self):
         self.task_vm.cancel()
+        self._post_backup_vm.cancel()
         self.backup_service.cancel()
         self._log("用户取消备份操作")
         self.cancel_btn.setEnabled(False)
@@ -1245,45 +1250,72 @@ class BackupView(RefreshOnShowView):
                 f"({target.completed_files}/{target.total_files} 文件)"
             )
 
-        # 数据闭环：备份关联项目时，把未入库的源文件自动导入为 asset，
-        # 并把成功的备份目标回写到 asset.backup_locations。
-        # execute_backup 内部已尝试回写 backup_locations，但只对已存在的 asset 生效；
-        # 因此这里先导入（幂等：已存在的会跳过），再对刚入库的 asset 补写 backup_locations。
         project_id = self._backup_project_id
         if project_id and job.status.value in ("completed", "partial"):
-            try:
-                files = getattr(job, "_files_cache", None)
-                if files is None:
-                    files = self.backup_service.scan_source(job.source_path)
-                source_paths = [f["path"] for f in files]
+            self._post_backup_job = job
+            self._post_backup_vm.start(
+                self._register_backup_assets,
+                job,
+                project_id,
+                inject_cancel_check=True,
+                task_name="备份后登记素材",
+                project_id=project_id,
+            )
+            self.start_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.status_label.setText("备份完成，正在后台登记素材…")
+            return
 
-                self._log(f"正在将 {len(source_paths)} 个源文件登记到项目...")
-                import_result = self.import_service.import_assets(
-                    project_id=project_id,
-                    file_paths=source_paths,
-                    compute_checksum=True,
-                    read_metadata=True,
-                    copy_to_workspace=False,  # 引用模式：文件已被备份，不再二次复制
+        self._finish_backup_ui(job)
+
+    def _register_backup_assets(self, job, project_id, cancel_check=None):
+        """后台登记备份源素材并回写成功目标，避免 UI 线程读盘和算哈希。"""
+        files = getattr(job, "_files_cache", None)
+        if files is None:
+            files = self.backup_service.scan_source(job.source_path)
+        source_paths = [item["path"] for item in files]
+        import_result = self.import_service.import_assets(
+            project_id=project_id,
+            file_paths=source_paths,
+            compute_checksum=True,
+            read_metadata=True,
+            copy_to_workspace=False,
+            cancel_check=cancel_check,
+        )
+        imported = import_result.get("imported", 0)
+        for target in job.targets:
+            if target.status.value == "completed":
+                self.db_service.add_backup_location_to_assets(
+                    source_paths, target.path, project_id=project_id
                 )
+        return {
+            "source_count": len(source_paths),
+            "imported": imported,
+            "skipped": import_result.get("skipped", 0),
+            "failed": import_result.get("failed", 0),
+        }
 
-                imported = import_result.get("imported", 0)
-                skipped = import_result.get("skipped", 0)
-                failed = import_result.get("failed", 0)
-                self._log(
-                    f"登记完成: 新增 {imported}, 跳过 {skipped}（已存在）, 失败 {failed}"
-                )
+    @Slot(object)
+    def _on_post_backup_finished(self, result):
+        job, self._post_backup_job = self._post_backup_job, None
+        if job is None:
+            return
+        self._log(
+            f"登记完成: 新增 {result['imported']}, 跳过 {result['skipped']}（已存在）, "
+            f"失败 {result['failed']}"
+        )
+        self._finish_backup_ui(job)
 
-                # 对刚入库的 asset 补写 backup_locations（execute_backup 内部那次回写
-                # 发生在导入之前，未覆盖新入库 asset）
-                if imported > 0:
-                    for t in job.targets:
-                        if t.status.value == "completed":
-                            self.db_service.add_backup_location_to_assets(
-                                source_paths, t.path, project_id=project_id
-                            )
-            except Exception as e:
-                self._log(f"自动登记素材失败（不影响备份结果）: {e}")
+    @Slot(str)
+    def _on_post_backup_error(self, error):
+        job, self._post_backup_job = self._post_backup_job, None
+        self._log(f"自动登记素材失败（不影响备份结果）: {error}")
+        if job is not None:
+            self._finish_backup_ui(job)
 
+    def _finish_backup_ui(self, job):
+        self.start_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
         # 广播 assets_changed，让素材库知道 backup_locations 已更新
         if job.status.value in ("completed", "partial"):
             try:

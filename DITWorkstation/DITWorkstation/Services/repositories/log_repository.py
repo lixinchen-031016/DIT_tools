@@ -212,7 +212,7 @@ class LogRepository(BaseRepository):
         object_id: str = "",
         recovery_id: str = "",
     ) -> str:
-        log_id = str(uuid.uuid4())[:8]
+        log_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO operation_logs "
             "(log_id, project_id, event, detail, result_status, object_type, object_id, recovery_id, created_at) "

@@ -378,13 +378,16 @@ def test_main_startup_routes_wizard_and_restored_config(monkeypatch):
         def show(self):
             events.append("show")
 
+        def _select_stack_index(self, index):
+            self.nav_list.setCurrentRow(index)
+
     class FakeWizard:
         _created_workspace_id = "ws-created"
         _created_project_id = "project-created"
 
     monkeypatch.setattr(app_main, "QApplication", FakeApp)
     monkeypatch.setattr(app_main.config, "ensure_dirs", lambda: events.append("dirs"))
-    monkeypatch.setattr(app_main, "apply_saved_config", lambda: "recovered.json")
+    monkeypatch.setattr(app_main, "_settings_recovery_path", "recovered.json")
     monkeypatch.setattr(
         app_main, "ensure_personal_default_workspace_path", lambda _db: None
     )
@@ -540,6 +543,17 @@ def _teardown_main_window(window):
         pass
     reset_singletons()
     reset_session_state()
+
+
+def test_main_window_task_poll_ignores_deleted_worker_wrapper():
+    """后台任务轮询容忍 Qt 已销毁但 Python 仍引用的线程包装对象。"""
+    from DITWorkstation.Views.main_window import MainWindow
+
+    class DeletedWorker:
+        def isRunning(self):
+            raise RuntimeError("Internal C++ object already deleted")
+
+    assert MainWindow._worker_is_running(DeletedWorker()) is False
 
 
 def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
@@ -1248,7 +1262,13 @@ def test_import_view_e2e_copy_to_workspace_after_cross_page_select(
         view._on_show_refresh()
         assert view.current_project is not None
         # 第 3 步：选择源目录并扫描（默认全勾选）
+        scan_loop = QEventLoop()
+        view._scan_vm.finished.connect(lambda *_: scan_loop.quit())
+        view._scan_vm.error.connect(lambda *_: scan_loop.quit())
+        QTimer.singleShot(15000, scan_loop.quit)
         view.set_source_folder(str(source), auto_scan=True)
+        if view._scan_vm.is_running():
+            scan_loop.exec()
         assert view._selected_files(), "扫描后文件应默认勾选"
         # 第 4 步：勾选「复制到工作区」，地址提示显示真实路径、导入按钮可用
         view.copy_mode_check.setChecked(True)

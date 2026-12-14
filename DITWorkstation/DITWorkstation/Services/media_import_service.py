@@ -324,7 +324,21 @@ class MediaImportService:
             pool.shutdown(wait=False, cancel_futures=True)
 
         if assets:
-            self.db_service.add_media_assets_batch(assets)
+            try:
+                inserted = self.db_service.add_media_assets_batch(assets)
+            except Exception as exc:
+                inserted = 0
+                insert_error = str(exc)
+            else:
+                insert_error = "素材记录写入数据库失败"
+            if inserted != len(assets):
+                failed_assets = {asset.asset_id for asset in assets}
+                for detail in details:
+                    if detail.get("asset_id") in failed_assets or detail.get("status") == "imported":
+                        detail["status"] = "failed"
+                        detail["error"] = insert_error
+                failed += len(assets)
+                imported -= len(assets)
 
         # 按输入顺序稳定输出 details（并发完成顺序与输入顺序无关）
         details.sort(key=lambda d: order.get(d["path"], 0))
@@ -345,6 +359,7 @@ class MediaImportService:
                 f"共 {total} 个，成功 {imported}，跳过 {skipped}，失败 {failed}"
                 + ("，已取消" if cancelled else ""),
                 project_id=project_id,
+                status="error" if failed else "success",
             )
         except Exception as e:
             logger.warning(f"记录导入操作日志失败: {e}")
@@ -441,7 +456,7 @@ class MediaImportService:
                 logger.debug(f"读取视频元数据失败 {file_path}: {e}")
 
         asset = MediaAsset(
-            asset_id=str(uuid.uuid4())[:8],
+            asset_id=str(uuid.uuid4()),
             project_id=project_id,
             file_path=normalize_path(str(path)),
             file_name=path.name,

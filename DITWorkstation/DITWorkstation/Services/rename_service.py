@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from DITWorkstation.Models import OperationResult, OperationStatus, RenameRule
-from DITWorkstation.Utils import now_local, sanitize_filename
+from DITWorkstation.Utils import logger, now_local, sanitize_filename
 
 
 def _same_file(left: Path, right: Path) -> bool:
@@ -22,6 +22,9 @@ def _same_file(left: Path, right: Path) -> bool:
 
 class RenameService:
     """文件重命名服务"""
+
+    def __init__(self):
+        self.last_errors: list[str] = []
 
     def preview_rename(
         self, files: list[str], rule: RenameRule
@@ -64,6 +67,7 @@ class RenameService:
         """
         rename_pairs = self.preview_rename(files, rule)
         results = []
+        self.last_errors = []
         total = len(rename_pairs)
 
         for i, (old_path, new_path) in enumerate(rename_pairs):
@@ -92,17 +96,30 @@ class RenameService:
                     new = new.parent / f"{stem}_{counter}{suffix}"
                     counter += 1
 
-            if same_location:
-                # 大小写不敏感文件系统上，直接改大小写可能失败；用临时名中转
-                temp = old.with_name(f"{old.name}.dit-case-tmp")
-                counter = 1
-                while temp.exists():
-                    temp = old.with_name(f"{old.name}.dit-case-tmp{counter}")
-                    counter += 1
-                old.rename(temp)
-                temp.rename(new)
-            else:
-                old.rename(new)
+            try:
+                if same_location:
+                    # 大小写不敏感文件系统上，直接改大小写可能失败；用临时名中转
+                    temp = old.with_name(f"{old.name}.dit-case-tmp")
+                    counter = 1
+                    while temp.exists():
+                        temp = old.with_name(f"{old.name}.dit-case-tmp{counter}")
+                        counter += 1
+                    old.rename(temp)
+                    try:
+                        temp.rename(new)
+                    except OSError:
+                        if temp.exists():
+                            temp.rename(old)
+                        raise
+                else:
+                    old.rename(new)
+            except OSError as exc:
+                error = f"{old_path}: {exc}"
+                self.last_errors.append(error)
+                logger.error(f"批量重命名失败: {error}")
+                if progress_callback:
+                    progress_callback(i + 1, total, f"失败: {old.name}")
+                continue
             results.append((old_path, str(new)))
 
             if progress_callback:
@@ -163,6 +180,35 @@ class RenameService:
             results = self.execute_rename(group, group_rule)
             all_results.extend(results)
         return all_results
+
+    def sync_asset_paths(self, db_service, results) -> tuple[int, int]:
+        """把重命名结果同步到数据库中的素材路径。
+
+        所有「重命名后回写 media_assets」的场景（手动重命名页、相机卡 SOP）
+        统一经由本方法，避免同一写路径散落在多个调用方。
+
+        Returns:
+            (synced, unmatched)：已入库并更新成功数、磁盘上已重命名但未入库数。
+        """
+        synced = 0
+        unmatched = 0
+        for old_path, new_path in results:
+            try:
+                ok = db_service.update_asset_path_by_old_path(
+                    old_path, new_path, Path(new_path).name
+                )
+            except Exception as e:
+                logger.error(f"同步重命名到 DB 失败 {old_path}: {e}")
+                continue
+            if ok:
+                synced += 1
+            else:
+                unmatched += 1
+        return synced, unmatched
+
+    def record_rename_history(self, db_service, results, project_id=None):
+        """持久化重命名映射，供后续安全回退。"""
+        return db_service.create_rename_history(results, project_id)
 
     def rollback_rename(
         self,

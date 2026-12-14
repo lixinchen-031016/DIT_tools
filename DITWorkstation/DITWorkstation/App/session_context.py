@@ -90,8 +90,8 @@ def set_current_workspace(workspace_id):
 
     # 当前项目若不属于新工作区则清除。查询失败时保留选择，避免瞬态
     # 数据库锁/IO 错误无声地清空用户状态。
-    project_invalid = False
-    if workspace_id is not None and project_id is not None:
+    project_invalid = workspace_id is None and project_id is not None
+    if project_id is not None and not project_invalid:
         try:
             proj = get_db_service().get_project(project_id)
             project_invalid = proj is None or proj.workspace_id != workspace_id

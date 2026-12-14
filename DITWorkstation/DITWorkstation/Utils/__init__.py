@@ -1,4 +1,11 @@
-"""工具模块"""
+"""工具模块。
+
+UI 线程工具（workers）与文件扫描器（scanner）按需惰性导出：
+Services / App / Models 只需 logger、路径与单例获取函数时，不会因为
+`import DITWorkstation.Utils` 而连带加载 PySide6，避免业务层隐式依赖 UI 框架。
+"""
+
+from typing import TYPE_CHECKING
 
 from .common import (
     Logger,
@@ -48,8 +55,31 @@ from .common import (
     sanitize_filename,
     save_app_settings,
 )
-from .scanner import scan_files
-from .workers import SimpleWorkerThread, WorkerSignals, WorkerThread
+
+#: 惰性导出：名称 → 所在子模块。首次访问时才导入，避免拉起 PySide6。
+_LAZY_EXPORTS = {
+    "SimpleWorkerThread": "workers",
+    "WorkerSignals": "workers",
+    "WorkerThread": "workers",
+    "scan_files": "scanner",
+}
+
+if TYPE_CHECKING:  # 仅为类型检查器声明惰性导出的符号
+    from .scanner import scan_files
+    from .workers import SimpleWorkerThread, WorkerSignals, WorkerThread
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module = import_module(f".{module_name}", __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "Logger",

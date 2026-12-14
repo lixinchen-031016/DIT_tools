@@ -214,4 +214,4 @@ def import_logs_csv(
 def _new_id() -> str:
     import uuid
 
-    return str(uuid.uuid4())[:8]
+    return str(uuid.uuid4())

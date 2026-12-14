@@ -353,8 +353,8 @@ class CommandPalette(QDialog):
                 idx = get_nav_index(nav_key)
                 if idx is not None:
                     parent = self.parent()
-                    if parent and hasattr(parent, "nav_list"):
-                        parent.nav_list.setCurrentRow(idx)
+                    if parent and hasattr(parent, "_select_stack_index"):
+                        parent._select_stack_index(idx)
         except Exception as exc:
             logger.warning(f"命令面板执行失败: {exc}")
             self.close()

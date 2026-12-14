@@ -311,31 +311,30 @@ class RenameView(RefreshOnShowView):
         self._restore_ui()
 
         # 数据闭环：把重命名结果回写到 DB 的 media_assets.file_path/file_name
-        synced = 0
-        unmatched = 0
-        for old_path, new_path in results:
-            try:
-                new_name = Path(new_path).name
-                ok = self.db_service.update_asset_path_by_old_path(
-                    old_path, new_path, new_name
-                )
-                if ok:
-                    synced += 1
-                else:
-                    unmatched += 1
-            except Exception as e:
-                logger.error(f"同步重命名到 DB 失败 {old_path}: {e}")
+        synced, unmatched = self.rename_service.sync_asset_paths(
+            self.db_service, results
+        )
 
         msg = f"成功重命名 {len(results)} 个文件"
+        if self.rename_service.last_errors:
+            msg += f"，{len(self.rename_service.last_errors)} 个文件失败"
         if synced or unmatched:
             msg += f"\n\n数据库同步：{synced} 个已入库素材路径已更新"
             if unmatched:
                 msg += f"，{unmatched} 个未入库（仅文件系统重命名）"
-        QMessageBox.information(self, "重命名完成", msg)
+        if self.rename_service.last_errors:
+            msg += "\n\n失败详情：\n" + "\n".join(
+                self.rename_service.last_errors[:10]
+            )
+            QMessageBox.warning(self, "重命名部分完成", msg)
+        else:
+            QMessageBox.information(self, "重命名完成", msg)
 
         # 持久化映射；回退会先确认全部文件状态再执行，避免覆盖后续变更。
         try:
-            history = self.db_service.create_rename_history(results)
+            history = self.rename_service.record_rename_history(
+                self.db_service, results
+            )
             if history:
                 self._last_rename_id = history.recovery_id
                 self.undo_btn.setEnabled(True)

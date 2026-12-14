@@ -175,7 +175,7 @@ def test_restore_project_with_files(db_service, tmp_dir):
     assets = db_service.get_media_assets(result["project"].project_id)
     assert len(assets) == 2
     for a in assets:
-        assert a.file_path.startswith(str(restore_dir))
+        assert Path(a.file_path).is_relative_to(restore_dir.resolve())
         assert Path(a.file_path).exists()
 
 

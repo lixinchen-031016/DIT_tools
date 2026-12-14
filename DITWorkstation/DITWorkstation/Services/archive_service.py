@@ -19,6 +19,7 @@ from DITWorkstation.Services.checksum_service import ChecksumService
 from DITWorkstation.Utils import (
     get_checksum_service,
     logger,
+    normalize_path,
     now_local,
     sanitize_filename,
 )
@@ -315,6 +316,7 @@ class ArchiveService:
                 for name in zf.namelist()
             )
             file_map = {}
+            committed_files = []
             if has_files and restore_files:
                 if not files_dest:
                     raise ValueError("归档包内含素材文件，请提供还原目录 files_dest")
@@ -354,7 +356,7 @@ class ArchiveService:
                     for member_name, (rel, stage_target) in staged.items():
                         asset_info = checksums.get(member_name)
                         if verify and asset_info and asset_info.get("checksum_value"):
-                            cached = self.checksum_service.compute_file_checksum(
+                            cached = self.checksum_service.compute_file_checksum_fresh(
                                 str(stage_target),
                                 self._checksum_algorithm(
                                     asset_info.get("checksum_algorithm")
@@ -363,109 +365,114 @@ class ArchiveService:
                             )
                             if cached.hash_value != asset_info["checksum_value"]:
                                 raise ValueError(f"归档文件校验和不一致: {member_name}")
-                    for member_name, (rel, stage_target) in staged.items():
-                        target = self._safe_restore_target(dest_root, rel)
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(str(stage_target), str(target))
-                        file_map[member_name] = str(target)
-
-            old_name = manifest["project"].get("name", "恢复项目")
-            project = self._create_restored_project(
-                old_name, manifest["project"], workspace_id
-            )
-
-            old_log_to_new = {}
-            for d in log_dicts:
-                log = ShootingLog(
-                    log_id=str(uuid.uuid4())[:8],
-                    project_id=project.project_id,
-                    scene=d.get("scene", ""),
-                    shot=d.get("shot", ""),
-                    take=d.get("take", ""),
-                    description=d.get("description", ""),
-                    camera=d.get("camera", ""),
-                    lens=d.get("lens", ""),
-                    iso=d.get("iso", 0),
-                    aperture=d.get("aperture", ""),
-                    shutter_speed=d.get("shutter_speed", ""),
-                    notes=d.get("notes", ""),
-                    shot_id=d.get("shot_id"),
-                )
-                old_log_to_new[d["log_id"]] = log.log_id
-                self.db_service.create_shooting_log(log)
-
-            restored_assets = 0
-            restored_files = 0
-            missing_files = 0
-            mismatches = []
-            total = len(asset_dicts)
-            for i, d in enumerate(asset_dicts):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("恢复已取消")
-                if progress_callback:
-                    progress_callback(i, total, f"恢复: {d.get('file_name', '')}")
-
-                file_path = d.get("file_path", "")
-                archive_file = d.get("archive_file", "")
-                if archive_file and archive_file in file_map:
-                    file_path = file_map[archive_file]
-                    restored_files += 1
-                    if verify and d.get("checksum_value"):
-                        try:
-                            cached = self.checksum_service.compute_file_checksum(
-                                file_path, cancel_check=cancel_check
-                            )
-                            if cached.hash_value != d["checksum_value"]:
-                                mismatches.append(
-                                    f"{d.get('file_name', file_path)}: 校验和不一致"
+                    try:
+                        for member_name, (rel, stage_target) in staged.items():
+                            target = self._safe_restore_target(dest_root, rel)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            if target.exists():
+                                raise FileExistsError(
+                                    f"还原目标已存在，未覆盖: {target}"
                                 )
-                        except Exception as e:
-                            mismatches.append(f"{d.get('file_name', file_path)}: {e}")
-                elif archive_file:
-                    missing_files += 1
+                            os.replace(str(stage_target), str(target))
+                            committed_files.append(target)
+                            file_map[member_name] = str(target)
+                    except Exception:
+                        for restored_path in committed_files:
+                            Path(restored_path).unlink(missing_ok=True)
+                        raise
 
-                old_log_id = d.get("log_id")
-                asset = MediaAsset(
-                    asset_id=str(uuid.uuid4())[:8],
-                    project_id=project.project_id,
-                    file_path=file_path,
-                    file_name=d.get("file_name", Path(file_path).name),
-                    file_size=d.get("file_size", 0),
-                    file_type=d.get("file_type", ""),
-                    asset_type=d.get("asset_type", "other"),
-                    checksum_algorithm=d.get("checksum_algorithm", "xxhash64"),
-                    checksum_value=d.get("checksum_value", ""),
-                    scene=d.get("scene", ""),
-                    shot=d.get("shot", ""),
-                    take=d.get("take", ""),
-                    camera_make=d.get("camera_make", ""),
-                    camera_model=d.get("camera_model", ""),
-                    backup_locations=d.get("backup_locations", []),
-                    log_id=old_log_to_new.get(old_log_id) if old_log_id else None,
-                    is_working_copy=bool(d.get("is_working_copy", False)),
-                    original_path=d.get("original_path", ""),
-                    width=d.get("width", 0),
-                    height=d.get("height", 0),
-                    duration_seconds=d.get("duration_seconds", 0.0),
-                    lens_model=d.get("lens_model", ""),
-                    focal_length=d.get("focal_length", ""),
-                    video_metadata=d.get("video_metadata", ""),
-                    rating=d.get("rating", 0),
-                    tags=d.get("tags", ""),
-                    notes=d.get("notes", ""),
-                )
-                if d.get("date_imported"):
-                    try:
-                        asset.date_imported = datetime.fromisoformat(d["date_imported"])
-                    except ValueError:
-                        pass
-                if d.get("date_taken"):
-                    try:
-                        asset.date_taken = datetime.fromisoformat(d["date_taken"])
-                    except ValueError:
-                        pass
-                self.db_service.add_media_asset(asset)
-                restored_assets += 1
+            try:
+                with self.db_service.transaction():
+                    old_name = manifest["project"].get("name", "恢复项目")
+                    project = self._create_restored_project(
+                        old_name, manifest["project"], workspace_id
+                    )
+
+                    old_log_to_new = {}
+                    for d in log_dicts:
+                        log = ShootingLog(
+                            log_id=str(uuid.uuid4()),
+                            project_id=project.project_id,
+                            scene=d.get("scene", ""),
+                            shot=d.get("shot", ""),
+                            take=d.get("take", ""),
+                            description=d.get("description", ""),
+                            camera=d.get("camera", ""),
+                            lens=d.get("lens", ""),
+                            iso=d.get("iso", 0),
+                            aperture=d.get("aperture", ""),
+                            shutter_speed=d.get("shutter_speed", ""),
+                            notes=d.get("notes", ""),
+                            shot_id=d.get("shot_id"),
+                        )
+                        old_log_to_new[d["log_id"]] = log.log_id
+                        self.db_service.create_shooting_log(log)
+
+                    restored_assets = 0
+                    restored_files = 0
+                    missing_files = 0
+                    mismatches = []
+                    total = len(asset_dicts)
+                    for i, d in enumerate(asset_dicts):
+                        if cancel_check and cancel_check():
+                            raise InterruptedError("恢复已取消")
+                        if progress_callback:
+                            progress_callback(i, total, f"恢复: {d.get('file_name', '')}")
+
+                        file_path = d.get("file_path", "")
+                        archive_file = d.get("archive_file", "")
+                        if archive_file and archive_file in file_map:
+                            file_path = file_map[archive_file]
+                            restored_files += 1
+                        elif archive_file:
+                            missing_files += 1
+
+                        old_log_id = d.get("log_id")
+                        asset = MediaAsset(
+                            asset_id=str(uuid.uuid4()),
+                            project_id=project.project_id,
+                            file_path=normalize_path(file_path),
+                            file_name=d.get("file_name", Path(file_path).name),
+                            file_size=d.get("file_size", 0),
+                            file_type=d.get("file_type", ""),
+                            asset_type=d.get("asset_type", "other"),
+                            checksum_algorithm=d.get("checksum_algorithm", "xxhash64"),
+                            checksum_value=d.get("checksum_value", ""),
+                            scene=d.get("scene", ""),
+                            shot=d.get("shot", ""),
+                            take=d.get("take", ""),
+                            camera_make=d.get("camera_make", ""),
+                            camera_model=d.get("camera_model", ""),
+                            backup_locations=d.get("backup_locations", []),
+                            log_id=old_log_to_new.get(old_log_id) if old_log_id else None,
+                            is_working_copy=bool(d.get("is_working_copy", False)),
+                            original_path=d.get("original_path", ""),
+                            width=d.get("width", 0),
+                            height=d.get("height", 0),
+                            duration_seconds=d.get("duration_seconds", 0.0),
+                            lens_model=d.get("lens_model", ""),
+                            focal_length=d.get("focal_length", ""),
+                            video_metadata=d.get("video_metadata", ""),
+                            rating=d.get("rating", 0),
+                            tags=d.get("tags", ""),
+                            notes=d.get("notes", ""),
+                        )
+                        if d.get("date_imported"):
+                            try:
+                                asset.date_imported = datetime.fromisoformat(d["date_imported"])
+                            except ValueError:
+                                pass
+                        if d.get("date_taken"):
+                            try:
+                                asset.date_taken = datetime.fromisoformat(d["date_taken"])
+                            except ValueError:
+                                pass
+                        self.db_service.add_media_asset(asset)
+                        restored_assets += 1
+            except Exception:
+                for restored_path in committed_files:
+                    Path(restored_path).unlink(missing_ok=True)
+                raise
 
         if progress_callback:
             progress_callback(total, total, "完成")

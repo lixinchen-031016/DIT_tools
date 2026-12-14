@@ -589,8 +589,8 @@ class ProjectDashboardView(RefreshOnShowView):
             return
         try:
             main_window = self.window()
-            if hasattr(main_window, "nav_list"):
-                main_window.nav_list.setCurrentRow(view_index)
+            if hasattr(main_window, "_select_stack_index"):
+                main_window._select_stack_index(view_index)
             else:
                 logger.warning(f"_jump_to 找不到 nav_list，view_index={view_index}")
         except Exception as e:

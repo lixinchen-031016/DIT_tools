@@ -113,8 +113,14 @@ class TestCardIdentity:
         empty.mkdir()
         assert compute_card_fingerprint(str(empty)) == ""
 
-    def test_processed_flags(self):
+    def test_processed_flags(self, monkeypatch):
+        from DITWorkstation.App import config
+
         fp = "abe" + "0" * 21
+        monkeypatch.setattr(config, "processed_card_fingerprints", [], raising=False)
+        monkeypatch.setattr(
+            "DITWorkstation.Utils.save_app_settings", lambda **_updates: None
+        )
         mark_fingerprint_processed(fp)
         assert is_fingerprint_processed(fp)
 

@@ -504,10 +504,35 @@ class WorkspaceProjectSelector(QWidget):
         if project_id is None:
             self.project_combo.setCurrentIndex(0)
         else:
+            found = False
             for i in range(self.project_combo.count()):
                 if self.project_combo.itemData(i) == project_id:
                     self.project_combo.setCurrentIndex(i)
+                    found = True
                     break
+            if not found:
+                try:
+                    project = self._db_service.get_project(project_id)
+                except Exception:
+                    project = None
+                if project is not None:
+                    if self._show_workspace and project.workspace_id:
+                        for i in range(self.workspace_combo.count()):
+                            if self.workspace_combo.itemData(i) == project.workspace_id:
+                                self.workspace_combo.setCurrentIndex(i)
+                                break
+                        self.project_combo.blockSignals(False)
+                        self._suppress_broadcast = False
+                        self._load_projects()
+                        self._suppress_broadcast = True
+                        self.project_combo.blockSignals(True)
+                    target = self.project_combo.findData(project_id)
+                    if target < 0:
+                        self.project_combo.addItem(
+                            f"{project.name} ({project.project_id})", project.project_id
+                        )
+                        target = self.project_combo.count() - 1
+                    self.project_combo.setCurrentIndex(target)
         self.project_combo.blockSignals(False)
         self._suppress_broadcast = False
         # 通知宿主视图（不广播到全局，避免回环）

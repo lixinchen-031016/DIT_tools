@@ -3,7 +3,7 @@
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Slot
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -46,11 +46,6 @@ from DITWorkstation.App.session_context import (
     set_current_workspace,
 )
 from DITWorkstation.App.version import APP_VERSION
-from DITWorkstation.Services.card_automation_service import CardAutomationService
-from DITWorkstation.Services.card_identity import (
-    CardBatchQueue,
-    compute_card_fingerprint,
-)
 from DITWorkstation.Services.integrity_scheduler import (
     IntegrityScheduler,
     ScheduledTaskService,
@@ -58,13 +53,7 @@ from DITWorkstation.Services.integrity_scheduler import (
 from DITWorkstation.Services.volume_monitor import VolumeMonitor
 from DITWorkstation.Utils import get_db_service, logger
 from DITWorkstation.Utils.workers import WorkerThread
-from DITWorkstation.Views.backup_view import BackupView
 from DITWorkstation.Views.first_run_wizard import SOP_GUIDE_TEXT, FirstRunWizard
-from DITWorkstation.Views.library_view import LibraryView
-from DITWorkstation.Views.media_import_view import MediaImportView
-from DITWorkstation.Views.project_dashboard_view import ProjectDashboardView
-from DITWorkstation.Views.raw_extraction_view import RawExtractionView
-from DITWorkstation.Views.rename_view import RenameView
 from DITWorkstation.Views.Styles.theme import COLOR, FONT_SIZE, RADIUS
 
 # ===== 导航壳层布局常量（对应报告 §4.1 / §8.4）=====
@@ -85,11 +74,89 @@ _NAV_ICON_BY_KEY = {
 }
 
 
+# 视图工厂与「导航 key ↔ 属性名」映射：视图按需实例化（首次导航时才构建），
+# 避免启动阶段一次性构建全部页面及其数据库查询 / 控件样式计算。
+# 工厂内部惰性导入视图模块，主窗口壳层不再与具体页面实现强耦合。
+def _new_dashboard_view():
+    from DITWorkstation.Views.project_dashboard_view import ProjectDashboardView
+
+    return ProjectDashboardView()
+
+
+def _new_import_view():
+    from DITWorkstation.Views.media_import_view import MediaImportView
+
+    return MediaImportView()
+
+
+def _new_backup_view():
+    from DITWorkstation.Views.backup_view import BackupView
+
+    return BackupView()
+
+
+def _new_raw_view():
+    from DITWorkstation.Views.raw_extraction_view import RawExtractionView
+
+    return RawExtractionView()
+
+
+def _new_rename_view():
+    from DITWorkstation.Views.rename_view import RenameView
+
+    return RenameView()
+
+
+def _new_library_view():
+    from DITWorkstation.Views.library_view import LibraryView
+
+    return LibraryView()
+
+
+_VIEW_FACTORIES = {
+    "dashboard": _new_dashboard_view,
+    "import": _new_import_view,
+    "backup": _new_backup_view,
+    "raw": _new_raw_view,
+    "rename": _new_rename_view,
+    "library": _new_library_view,
+}
+_VIEW_ATTR_BY_KEY = {
+    "dashboard": "dashboard_view",
+    "import": "import_view",
+    "backup": "backup_view",
+    "raw": "raw_view",
+    "rename": "rename_view",
+    "library": "library_view",
+}
+_VIEW_KEY_BY_ATTR = {attr: key for key, attr in _VIEW_ATTR_BY_KEY.items()}
+
+
 class MainWindow(QMainWindow):
     """主窗口"""
 
+    _background_status = Signal(str, object)
+    _camera_identified = Signal(object)
+
+    def __getattr__(self, name: str):
+        """按需创建尚未实例化的视图属性（懒加载）。
+
+        仅对当前模式下激活的视图生效；未激活视图在构建阶段显式置为 None，
+        因此不会走到这里（`hasattr` 行为与改造前一致）。
+        """
+        key = _VIEW_KEY_BY_ATTR.get(name)
+        if key is not None and key in self.__dict__.get("_active_view_keys", ()):
+            view = self._ensure_view(key)
+            if view is not None:
+                return view
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
     def __init__(self):
         super().__init__()
+        self._background_status.connect(self._set_task_status)
+        self._camera_identified.connect(self._on_camera_identified)
         self.setWindowTitle(f"DIT工作站 {APP_VERSION} - 专业摄影数据管理")
         # 最小 1024x720（§8.4：适配小屏幕与系统缩放，不再固定 1200x800）
         self.setMinimumSize(1024, 720)
@@ -242,49 +309,63 @@ class MainWindow(QMainWindow):
         bar_layout.addWidget(self.context_palette_btn)
 
     def _build_view_stack(self):
-        """实例化视图并按当前功能模式填充内容栈。
+        """按当前功能模式布局内容栈，视图在首次导航时才实例化。
 
-        只实例化「当前激活导航列表」中出现的视图：
-        - 团队模式：全部 9 个视图；
-        - 个人模式：7 个（跳过 ShootingLogView / ReportView）；
-        - 极简模式：仅 MediaImportView。
-        未实例化的视图属性统一置为 None，避免不必要的数据库连接与后台线程；
-        其余引用这些视图的逻辑（后台服务、菜单、快捷键、关闭检查）均已按
-        None 安全兜底。
+        - 团队/个人模式：6 个导航项；极简模式：仅媒体导入；
+        - 每个导航项先放入轻量占位控件，保证栈索引与 get_nav_index 一致；
+        - 首屏视图（栈索引 0）立即构建，其余视图首次切页时构建，
+          避免启动阶段一次性付出全部 UI 构建与数据库查询成本；
+        - 未激活视图属性统一置为 None，保持既有契约。
         """
-        factories = {
-            "dashboard": ProjectDashboardView,
-            "import": MediaImportView,
-            "backup": BackupView,
-            "raw": RawExtractionView,
-            "rename": RenameView,
-            "library": LibraryView,
-        }
-        # key → 实例属性名（供测试与外部代码按名称访问）
-        attr_by_key = {
-            "dashboard": "dashboard_view",
-            "import": "import_view",
-            "backup": "backup_view",
-            "raw": "raw_view",
-            "rename": "rename_view",
-            "library": "library_view",
-        }
+        active_keys = [key for key, _text, _tooltip in self.active_nav_items]
+        self._active_view_keys = tuple(
+            key for key in active_keys if key in _VIEW_FACTORIES
+        )
+
+        # 未激活视图显式置 None（极简模式等场景按 None 探测）
+        for key, attr in _VIEW_ATTR_BY_KEY.items():
+            if key not in self._active_view_keys:
+                setattr(self, attr, None)
 
         self.stack = QStackedWidget()
-        # 先统一置空，避免新模式遗漏某个属性导致 AttributeError
-        for attr in attr_by_key.values():
-            setattr(self, attr, None)
-        self.view_by_key = {}
+        self.view_by_key: dict[str, QWidget] = {}
+        self._view_placeholders: dict[str, QWidget] = {}
+        for key in self._active_view_keys:
+            placeholder = QWidget()
+            self.stack.addWidget(placeholder)
+            self._view_placeholders[key] = placeholder
 
-        # addWidget 顺序与 active_nav_items 一致（索引即导航行号）
-        for key, _text, _tooltip in self.active_nav_items:
-            factory = factories.get(key)
-            if factory is None:
-                continue
-            view = factory()
-            setattr(self, attr_by_key[key], view)
-            self.view_by_key[key] = view
-            self.stack.addWidget(self._wrap_scrollable(view))
+        # 首屏立即构建，保证窗口显示时内容就绪
+        if self._active_view_keys:
+            self._ensure_view(self._active_view_keys[0])
+
+    def _ensure_view(self, key: str) -> QWidget | None:
+        """返回导航 key 对应的视图；尚未构建时先构建并替换占位控件。"""
+        view = self.view_by_key.get(key)
+        if view is not None:
+            return view
+        factory = _VIEW_FACTORIES.get(key)
+        if factory is None:
+            return None
+
+        view = factory()
+        container = self._wrap_scrollable(view)
+        self.view_by_key[key] = view
+        setattr(self, _VIEW_ATTR_BY_KEY[key], view)
+
+        placeholder = self._view_placeholders.pop(key, None)
+        if placeholder is not None:
+            # QStackedWidget 没有 replaceWidget：按原索引原位替换，保持栈索引稳定
+            index = self.stack.indexOf(placeholder)
+            was_current = self.stack.currentWidget() is placeholder
+            self.stack.removeWidget(placeholder)
+            self.stack.insertWidget(index, container)
+            placeholder.deleteLater()
+            if was_current:
+                self.stack.setCurrentIndex(index)
+        else:
+            self.stack.addWidget(container)
+        return view
 
     def _build_shortcuts(self):
         """注册全局导航、刷新和取消快捷键。"""
@@ -351,14 +432,17 @@ class MainWindow(QMainWindow):
         self.card_camera_info = None  # 最近插卡识别到的相机信息（EXIF）
         self._kiosk_active = False  # KIOSK 窗口打开期间主窗口让出卡片事件
         self._kiosk_window = None
-        # 相机卡自动化依赖备份视图（项目/备份方案模板查询），且受特性开关约束。
-        # 极简模式无备份视图且禁用 card_automation，此处安全跳过。
+        # 相机卡自动化依赖备份能力（项目/备份方案模板查询），且受特性开关约束。
+        # 这里只依赖数据库服务，不依赖备份视图实例；极简模式无备份能力时跳过。
         self.card_automation_service = None
         self.card_batch_queue = None
-        if is_enabled("card_automation") and self.backup_view is not None:
-            self.card_automation_service = CardAutomationService(
-                self.backup_view.db_service
+        if is_enabled("card_automation") and "backup" in self._active_view_keys:
+            from DITWorkstation.Services.card_automation_service import (
+                CardAutomationService,
             )
+            from DITWorkstation.Services.card_identity import CardBatchQueue
+
+            self.card_automation_service = CardAutomationService(get_db_service())
             # 多卡批处理队列
             self.card_batch_queue = CardBatchQueue(
                 start_cb=self._start_card_from_queue,
@@ -555,6 +639,8 @@ class MainWindow(QMainWindow):
         stack_index = self._row_to_stack_index.get(row)
         if stack_index is None:
             return
+        if 0 <= stack_index < len(self._active_view_keys):
+            self._ensure_view(self._active_view_keys[stack_index])
         self.stack.setCurrentIndex(stack_index)
 
     def _select_stack_index(self, stack_index: int):
@@ -613,8 +699,12 @@ class MainWindow(QMainWindow):
         running = self._running_workers()
         if not running:
             return
-        for _view, _attr, w in running:
+        for view, attr, w in running:
             try:
+                task_vm = getattr(view, attr, None)
+                if task_vm is not None and hasattr(task_vm, "cancel"):
+                    task_vm.cancel()
+                    continue
                 # 优先用协作式中断，worker 自行检查 isInterruptionRequested()
                 if hasattr(w, "requestInterruption"):
                     w.requestInterruption()
@@ -624,27 +714,59 @@ class MainWindow(QMainWindow):
                 logger.warning(f"取消 worker 失败: {e}")
 
     def _running_workers(self):
-        """收集所有视图中仍在运行的后台 worker。
+        """收集所有已创建视图中仍在运行的后台 worker。
 
         用于关闭窗口前判断是否有未完成的长耗时操作（备份/导入/RAW提取/重命名/报告/批量EXIF），
         避免强杀 QThread 导致 DB 写半截或文件拷贝残留。
-        个人模式隐藏 log/report，极简模式仅实例化媒体导入视图，
-        其余视图为 None，此处 getattr/None 判断安全跳过。
+        只遍历已实例化的视图：未访问过的页面不会有正在运行的任务。
         """
         candidates = []
-        for view, attr in (
-            (self.backup_view, "worker"),
-            (self.import_view, "worker"),
-            (self.raw_view, "worker"),
-            (self.rename_view, "_worker"),
-            (self.library_view, "_batch_worker"),
-        ):
+        seen_workers = set()
+        task_models = {
+            "backup": ("task_vm", "_post_backup_vm"),
+            "import": ("task_vm",),
+            "raw": ("task_vm", "_auto_import_vm"),
+            "rename": ("task_vm",),
+            "dashboard": ("task_vm",),
+            "library": ("_page_vm", "_export_vm"),
+        }
+        worker_attrs = {
+            "library": ("_batch_worker", "_missing_scan_worker"),
+        }
+        for key in (*task_models, *worker_attrs):
+            view = self.view_by_key.get(key)
             if view is None:
                 continue
-            w = getattr(view, attr, None)
-            if w is not None and w.isRunning():
-                candidates.append((view, attr, w))
+            for attr in task_models.get(key, ()):
+                task_vm = getattr(view, attr, None)
+                worker = getattr(task_vm, "worker", None)
+                if (
+                    worker is not None
+                    and self._worker_is_running(worker)
+                    and id(worker) not in seen_workers
+                ):
+                    candidates.append((view, attr, worker))
+                    seen_workers.add(id(worker))
+            for attr in worker_attrs.get(key, ()):
+                worker = getattr(view, attr, None)
+                if (
+                    worker is not None
+                    and self._worker_is_running(worker)
+                    and id(worker) not in seen_workers
+                ):
+                    candidates.append((view, attr, worker))
+                    seen_workers.add(id(worker))
         return candidates
+
+    @staticmethod
+    def _worker_is_running(worker) -> bool:
+        """Check a QThread wrapper that may have been deleted after task cleanup."""
+        try:
+            return worker.isRunning()
+        except RuntimeError:
+            # TaskViewModel and views release workers at completion. A timer tick
+            # can still hold a Python reference after Qt deleted the C++ object.
+            return False
 
     def _on_project_focus_changed(self, project_id):
         """当前项目切换时更新状态栏与顶部上下文条"""
@@ -727,15 +849,16 @@ class MainWindow(QMainWindow):
 
         names = []
         view_name_map = {}
-        for v, name in (
-            (self.backup_view, "数据备份"),
-            (self.import_view, "媒体导入"),
-            (self.raw_view, "RAW提取"),
-            (self.rename_view, "文件重命名"),
-            (self.library_view, "批量EXIF读取"),
+        for key, name in (
+            ("backup", "数据备份"),
+            ("import", "媒体导入"),
+            ("raw", "RAW提取"),
+            ("rename", "文件重命名"),
+            ("library", "批量EXIF读取"),
         ):
-            if v is not None:
-                view_name_map[id(v)] = name
+            view = self.view_by_key.get(key)
+            if view is not None:
+                view_name_map[id(view)] = name
         for view, _attr, _w in running:
             names.append(view_name_map.get(id(view), "后台任务"))
         task_text = "、".join(names)
@@ -777,22 +900,19 @@ class MainWindow(QMainWindow):
 
     def _start_card_automation(self, source_path: str):
         """按设置启动一次相机卡自动任务；同一时间只允许一个自动任务。"""
-        # 极简模式：相机卡自动化不可用（无备份视图、无自动化服务）
-        if self.card_automation_service is None or self.backup_view is None:
+        # 极简模式：相机卡自动化不可用（无自动化服务）
+        if self.card_automation_service is None:
             return
         if self.card_automation_worker and self.card_automation_worker.isRunning():
             self._set_task_status("已有相机卡自动任务正在执行", COLOR.WARNING)
             return
+        db_service = get_db_service()
         project_id = getattr(config, "auto_card_project_id", "")
         template_id = getattr(config, "auto_card_template_id", "")
         do_import = getattr(config, "auto_card_import", True)
         do_backup = getattr(config, "auto_card_backup", False)
         steps = getattr(config, "auto_card_steps", None) or None
-        template = (
-            self.backup_view.db_service.get_backup_template(template_id)
-            if template_id
-            else None
-        )
+        template = db_service.get_backup_template(template_id) if template_id else None
         if not project_id or (
             (do_backup or (steps and "backup" in steps)) and template is None
         ):
@@ -801,7 +921,7 @@ class MainWindow(QMainWindow):
                 f"相机卡自动化配置不完整: project={project_id} template={template_id}"
             )
             return
-        project = self.backup_view.db_service.get_project(project_id)
+        project = db_service.get_project(project_id)
         if project is None:
             self._set_task_status("自动化项目不存在，请检查设置", COLOR.WARNING)
             return
@@ -897,6 +1017,10 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.debug(f"相机识别异常 {path}: {e}")
             info = None
+        self._camera_identified.emit(info)
+
+    @Slot(object)
+    def _on_camera_identified(self, info):
         self.card_camera_info = info
         if info:
             label = f"{info['make']} {info['model']}".strip()
@@ -908,6 +1032,8 @@ class MainWindow(QMainWindow):
         # 多卡队列：记录指纹并派发下一张
         fingerprint = ""
         if source_path and self.card_batch_queue is not None:
+            from DITWorkstation.Services.card_identity import compute_card_fingerprint
+
             fp = compute_card_fingerprint(source_path)
             fingerprint = fp
             self.card_batch_queue.on_finished(fingerprint=fp)
@@ -961,11 +1087,11 @@ class MainWindow(QMainWindow):
             ok, summary = run_post_ingest_hook(command, context)
             if not ok:
                 logger.warning(f"post-ingest 钩子执行失败: {summary}")
-                self._set_task_status(
+                self._background_status.emit(
                     "post-ingest 钩子执行失败，详见日志", COLOR.WARNING
                 )
             else:
-                self._set_task_status("post-ingest 钩子执行完成", COLOR.SUCCESS)
+                self._background_status.emit("post-ingest 钩子执行完成", COLOR.SUCCESS)
 
         threading.Thread(target=_run, name="post-ingest-hook", daemon=True).start()
 
@@ -979,18 +1105,21 @@ class MainWindow(QMainWindow):
     def _init_integrity_scheduler(self):
         """启动完整性校验定时调度（按配置间隔）。
 
-        依赖备份视图；极简模式未实例化备份视图时安全跳过。
+        只依赖数据库服务，不触发备份视图实例化；极简模式无备份能力时跳过。
         """
-        if self.backup_view is None:
-            return
         interval = int(getattr(config, "integrity_check_interval_hours", 0) or 0)
         if interval <= 0:
             return
+        if "backup" not in self._active_view_keys:
+            return
         try:
+            from DITWorkstation.Services.backup_service import BackupService
+
+            db_service = get_db_service()
             scheduler = ScheduledTaskService()
             integrity = IntegrityScheduler(
-                self.backup_view.backup_service,
-                self.backup_view.db_service,
+                BackupService(db_service=db_service),
+                db_service,
                 scheduler,
             )
             integrity.setup(interval_hours=interval)

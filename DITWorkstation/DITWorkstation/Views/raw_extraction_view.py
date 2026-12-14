@@ -59,6 +59,10 @@ class RawExtractionView(RefreshOnShowView):
         self.task_vm = TaskViewModel(self, task_store=self.db_service)
         self.task_vm.finished.connect(self._on_finished)
         self.task_vm.error.connect(self._on_error)
+        self._auto_import_vm = TaskViewModel(self, task_store=self.db_service)
+        self._auto_import_vm.finished.connect(self._on_auto_import_finished)
+        self._auto_import_vm.error.connect(self._on_auto_import_error)
+        self._pending_import_result = None
         self._setup_ui()
         self._progress_sig.connect(self._on_progress)
         # 项目切换由共享控件处理（broadcast_none=False 保留"不关联"语义）
@@ -349,6 +353,7 @@ class RawExtractionView(RefreshOnShowView):
 
     def _cancel_extraction(self):
         self.task_vm.cancel()
+        self._auto_import_vm.cancel()
         self.service.cancel()
         self.cancel_btn.setEnabled(False)
         self.status_label.setText("正在取消...")
@@ -383,29 +388,70 @@ class RawExtractionView(RefreshOnShowView):
             f"color: {COLOR.SUCCESS if (not_found == 0 and failed == 0) else COLOR.WARNING};"
         )
 
-        # 数据闭环：提取后自动入库到所选项目，并继承原 JPG 的 log_id
+        # 数据闭环：在后台登记 RAW 素材，避免哈希和 EXIF 读取阻塞界面。
         project_id = self.selector.get_current_project_id()
         auto_import = self.auto_import_check.isChecked() and project_id is not None
-        imported_count = 0
-        log_inherited = 0
         if auto_import and success > 0 and project_id is not None:
-            try:
-                imported_count, log_inherited = self._auto_import_extracted(
-                    result, project_id
-                )
-                if imported_count > 0:
-                    self.status_label.setText(
-                        status_text
-                        + f"，已入库 {imported_count} 个（{log_inherited} 个继承 log_id）"
-                    )
-            except Exception as e:
-                logger.error(f"RAW 提取后自动入库失败: {e}", exc_info=True)
-                QMessageBox.warning(
-                    self,
-                    "自动入库失败",
-                    f"RAW 文件已提取到输出目录，但自动入库失败：\n{e}\n"
-                    "可稍后到「媒体导入」视图手动入库。",
-                )
+            self._pending_import_result = (result, project_id, status_text)
+            self.extract_btn.setEnabled(False)
+            self.scan_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.status_label.setText("提取完成，正在后台登记素材…")
+            self._auto_import_vm.start(
+                self._auto_import_extracted,
+                result,
+                project_id,
+                inject_cancel_check=True,
+                task_name="RAW 提取后入库",
+                project_id=project_id,
+            )
+            return
+
+        self._present_extraction_result(result, project_id, status_text, 0, 0)
+
+    @Slot(object)
+    def _on_auto_import_finished(self, counts):
+        pending = self._pending_import_result
+        self._pending_import_result = None
+        if pending is None:
+            return
+        result, project_id, status_text = pending
+        imported_count, log_inherited = counts
+        self._present_extraction_result(
+            result, project_id, status_text, imported_count, log_inherited
+        )
+
+    @Slot(str)
+    def _on_auto_import_error(self, error):
+        pending = self._pending_import_result
+        self._pending_import_result = None
+        if pending is None:
+            return
+        result, project_id, status_text = pending
+        logger.error(f"RAW 提取后自动入库失败: {error}")
+        QMessageBox.warning(
+            self,
+            "自动入库失败",
+            f"RAW 文件已提取到输出目录，但自动入库失败：\n{error}\n"
+            "可稍后到「媒体导入」视图手动入库。",
+        )
+        self._present_extraction_result(result, project_id, status_text, 0, 0)
+
+    def _present_extraction_result(
+        self, result, project_id, status_text, imported_count, log_inherited
+    ):
+        success = result["extracted"]
+        not_found = result["not_found"]
+        failed = result["failed"]
+        self.extract_btn.setEnabled(True)
+        self.scan_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText(status_text)
+        if imported_count > 0:
+            self.status_label.setText(
+                status_text
+                + f"，已入库 {imported_count} 个（{log_inherited} 个继承 log_id）"
+            )
 
         details = []
         if failed > 0:
@@ -439,7 +485,9 @@ class RawExtractionView(RefreshOnShowView):
             except Exception as e:
                 logger.error(f"广播 RAW 提取完成事件失败: {e}")
 
-    def _auto_import_extracted(self, result: dict, project_id: str) -> tuple:
+    def _auto_import_extracted(
+        self, result: dict, project_id: str, cancel_check=None
+    ) -> tuple:
         """把提取出的 RAW 文件入库到 project_id，并按原 JPG 的 log_id 继承。
 
         Returns:
@@ -490,6 +538,8 @@ class RawExtractionView(RefreshOnShowView):
             groups[lid].append(fp)
 
         for lid, files in groups.items():
+            if cancel_check and cancel_check():
+                break
             try:
                 r = self.import_service.import_assets(
                     project_id=project_id,
@@ -497,6 +547,7 @@ class RawExtractionView(RefreshOnShowView):
                     compute_checksum=True,
                     read_metadata=True,
                     log_id=lid,
+                    cancel_check=cancel_check,
                 )
                 imported_count += r.get("imported", 0)
                 if lid:

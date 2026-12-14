@@ -248,13 +248,35 @@ def verify_against_mhl(
                 }
             )
             continue
-        file_path = root / entry.path
+        relative_path = Path(entry.path)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            result.skipped += 1
+            result.details.append(
+                {
+                    "path": entry.path,
+                    "status": "skipped",
+                    "reason": "清单路径必须位于指定根目录内",
+                }
+            )
+            continue
+        root_resolved = root.resolve()
+        file_path = (root_resolved / relative_path).resolve()
+        if not file_path.is_relative_to(root_resolved):
+            result.skipped += 1
+            result.details.append(
+                {
+                    "path": entry.path,
+                    "status": "skipped",
+                    "reason": "清单路径解析后超出指定根目录",
+                }
+            )
+            continue
         if not file_path.is_file():
             result.missing += 1
             result.details.append({"path": entry.path, "status": "missing"})
             continue
 
-        actual = checksum_service.compute_file_checksum(
+        actual = checksum_service.compute_file_checksum_fresh(
             str(file_path), algorithm, cancel_check=cancel_check
         )
         if actual.hash_value.lower() == entry.hash_value.lower():

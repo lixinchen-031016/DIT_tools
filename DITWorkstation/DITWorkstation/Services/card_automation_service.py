@@ -1,7 +1,6 @@
 """相机卡自动化 SOP：按配置串联导入、备份、整理和交付步骤。"""
 
 from collections.abc import Callable
-from pathlib import Path
 
 from DITWorkstation.Models import BackupTemplate, RenameRule
 from DITWorkstation.Services.backup_service import BackupService
@@ -27,7 +26,11 @@ class CardAutomationService:
         self.import_service = MediaImportService(db_service=db_service)
         self.raw_service = RawExtractionService()
         self.rename_service = RenameService()
-        self.report_service = get_report_service()
+
+    @property
+    def report_service(self):
+        """按需获取报告服务：reportlab 只在真正执行报告步骤时加载。"""
+        return get_report_service()
 
     def execute(
         self,
@@ -180,12 +183,9 @@ class CardAutomationService:
                         STEP_RENAME, current / total if total else 1.0, message
                     ),
                 )
-                synced = 0
-                for old_path, new_path in result["rename"]:
-                    if self.db_service.update_asset_path_by_old_path(
-                        old_path, new_path, Path(new_path).name
-                    ):
-                        synced += 1
+                synced, _unmatched = self.rename_service.sync_asset_paths(
+                    self.db_service, result["rename"]
+                )
                 result["rename_synced"] = synced
             elif step == STEP_REPORT:
                 project = self.db_service.get_project(project_id)

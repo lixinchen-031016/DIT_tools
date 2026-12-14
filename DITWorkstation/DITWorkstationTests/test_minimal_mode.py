@@ -252,7 +252,13 @@ def test_view_start_import_flow_copies_to_target(
         view.current_project = project
         view.source_edit.setText(str(src.parent))
         view._sync_copy_check_state()
+        scan_loop = QEventLoop()
+        view._scan_vm.finished.connect(lambda *_: scan_loop.quit())
+        view._scan_vm.error.connect(lambda *_: scan_loop.quit())
+        QTimer.singleShot(15000, scan_loop.quit)
         view._scan_folder()
+        if view._scan_vm.is_running():
+            scan_loop.exec()
         assert view.files_table.rowCount() == 1
         assert view.copy_mode_check.isChecked() is True
 

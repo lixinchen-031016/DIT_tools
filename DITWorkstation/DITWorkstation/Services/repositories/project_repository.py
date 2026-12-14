@@ -24,7 +24,7 @@ class ProjectRepository(BaseRepository):
         if workspace_id is None or workspace_id == "default":
             workspace_id = self._database.get_or_create_default_workspace().workspace_id
         project = Project(
-            project_id=str(uuid.uuid4())[:8],
+            project_id=str(uuid.uuid4()),
             name=name,
             description=description,
             base_path=base_path,

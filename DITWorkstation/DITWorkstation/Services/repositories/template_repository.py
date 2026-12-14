@@ -23,7 +23,7 @@ class TemplateRepository(BaseRepository):
         self, name: str, description: str = "", base_path: str = "", notes: str = ""
     ) -> ProjectTemplate:
         template = ProjectTemplate(
-            template_id=str(uuid.uuid4())[:8],
+            template_id=str(uuid.uuid4()),
             name=name,
             description=description,
             base_path=base_path,
@@ -102,7 +102,7 @@ class TemplateRepository(BaseRepository):
         description: str = "",
     ) -> BackupTemplate:
         template = BackupTemplate(
-            template_id=str(uuid.uuid4())[:8],
+            template_id=str(uuid.uuid4()),
             name=name,
             target_paths=list(target_paths),
             algorithm=algorithm,
