@@ -127,6 +127,7 @@ class ProjectDashboardView(RefreshOnShowView):
         self.task_vm.error.connect(self._on_task_error)
         self.task_vm.finished.connect(self._on_task_finished)
         self._dashboard_task_kind = None
+        self._sop_hint_before_task = None
         self._setup_ui()
         self._archive_progress.connect(self._on_task_progress)
         # 监听选择控件的项目切换，刷新统计卡片
@@ -750,6 +751,14 @@ class ProjectDashboardView(RefreshOnShowView):
             logger.warning(f"恢复后广播 projects_changed 失败: {e}")
 
     def _set_task_running(self, running: bool, message: str = ""):
+        if running:
+            if self._sop_hint_before_task is None:
+                self._sop_hint_before_task = self.sop_hint.text()
+            if message:
+                self.sop_hint.setText(message)
+        elif self._sop_hint_before_task is not None:
+            self.sop_hint.setText(self._sop_hint_before_task)
+            self._sop_hint_before_task = None
         self.btn_archive.setEnabled(not running)
         self.btn_restore.setEnabled(not running)
         self.task_progress.setVisible(running)

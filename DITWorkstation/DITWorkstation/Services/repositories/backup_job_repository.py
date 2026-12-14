@@ -81,10 +81,11 @@ class BackupJobRepository(BaseRepository):
             return False
 
     def get(self, job_id: str) -> dict | None:
-        for raw in self.list_all():
-            if raw["job_id"] == job_id:
-                return raw
-        return None
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM backup_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        return self._deserialize_row(row) if row is not None else None
 
     def list_all(self, project_id: str | None = None) -> list[dict]:
         with self._connection() as conn:
@@ -97,51 +98,45 @@ class BackupJobRepository(BaseRepository):
                 rows = conn.execute(
                     "SELECT * FROM backup_jobs ORDER BY created_at DESC"
                 ).fetchall()
-        results = []
-        for row in rows:
+        return [self._deserialize_row(row) for row in rows]
+
+    def _deserialize_row(self, row) -> dict:
+        try:
+            targets = json.loads(row["targets_json"]) if row["targets_json"] else []
+        except (json.JSONDecodeError, TypeError):
+            targets = []
+        for target in targets:
+            target.setdefault("failed_files", [])
+            target.setdefault("pending_files", [])
+        completed_at = None
+        if row["completed_at"]:
             try:
-                targets = json.loads(row["targets_json"]) if row["targets_json"] else []
-            except (json.JSONDecodeError, TypeError):
-                targets = []
-            for target in targets:
-                target.setdefault("failed_files", [])
-                target.setdefault("pending_files", [])
-            completed_at = None
-            if row["completed_at"]:
-                try:
-                    completed_at = datetime.fromisoformat(row["completed_at"])
-                except ValueError:
-                    pass
-            try:
-                failed = (
-                    json.loads(row["failed_files_json"])
-                    if row["failed_files_json"]
-                    else []
-                )
-            except (json.JSONDecodeError, TypeError):
-                failed = []
-            try:
-                snapshots = (
-                    json.loads(row["snapshot_json"]) if row["snapshot_json"] else []
-                )
-            except (json.JSONDecodeError, TypeError):
-                snapshots = []
-            results.append(
-                {
-                    "job_id": row["job_id"],
-                    "project_id": row["project_id"],
-                    "source_path": row["source_path"],
-                    "algorithm": row["algorithm"],
-                    "total_files": row["total_files"],
-                    "total_bytes": row["total_bytes"],
-                    "status": row["status"],
-                    "targets": targets,
-                    "created_at": self._database._parse_datetime(row["created_at"]),
-                    "completed_at": completed_at,
-                    "failed_files_by_target": {
-                        item["path"]: item.get("files", []) for item in failed
-                    },
-                    "file_snapshots": snapshots,
-                }
+                completed_at = datetime.fromisoformat(row["completed_at"])
+            except ValueError:
+                pass
+        try:
+            failed = (
+                json.loads(row["failed_files_json"]) if row["failed_files_json"] else []
             )
-        return results
+        except (json.JSONDecodeError, TypeError):
+            failed = []
+        try:
+            snapshots = json.loads(row["snapshot_json"]) if row["snapshot_json"] else []
+        except (json.JSONDecodeError, TypeError):
+            snapshots = []
+        return {
+            "job_id": row["job_id"],
+            "project_id": row["project_id"],
+            "source_path": row["source_path"],
+            "algorithm": row["algorithm"],
+            "total_files": row["total_files"],
+            "total_bytes": row["total_bytes"],
+            "status": row["status"],
+            "targets": targets,
+            "created_at": self._database._parse_datetime(row["created_at"]),
+            "completed_at": completed_at,
+            "failed_files_by_target": {
+                item["path"]: item.get("files", []) for item in failed
+            },
+            "file_snapshots": snapshots,
+        }

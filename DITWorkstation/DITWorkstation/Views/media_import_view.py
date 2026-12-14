@@ -1273,14 +1273,15 @@ class MediaImportView(RefreshOnShowView):
 
         msg_box = QMessageBox(self)
         msg_box.setIcon(QMessageBox.Information)
-        msg_box.setWindowTitle("导入完成")
+        msg_box.setWindowTitle("导入已取消" if cancelled else "导入完成")
+        summary = "导入已取消，已完成文件的结果如下：" if cancelled else "导入完成！"
         msg_box.setText(
-            f"导入完成！\n\n成功: {imported} 个\n跳过: {skipped} 个\n失败: {failed} 个"
+            f"{summary}\n\n成功: {imported} 个\n跳过: {skipped} 个\n失败: {failed} 个"
         )
         # 「去数据备份」入口仅在备份模块可用时提供（极简模式无备份页）
         goto_backup_btn = (
             msg_box.addButton("去数据备份", QMessageBox.AcceptRole)
-            if is_nav_enabled("backup")
+            if is_nav_enabled("backup") and not cancelled
             else None
         )
         ok_btn = msg_box.addButton("确定", QMessageBox.RejectRole)

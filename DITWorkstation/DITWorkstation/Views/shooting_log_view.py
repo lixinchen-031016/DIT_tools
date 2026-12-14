@@ -36,6 +36,7 @@ from DITWorkstation.Utils import (
     safe_slot,
     sanitize_filename,
 )
+from DITWorkstation.ViewModels import TaskViewModel
 from DITWorkstation.Views.Styles.theme import COLOR, FONT_SIZE, RADIUS, TITLE_QSS
 from DITWorkstation.Views.Widgets import RefreshOnShowView, WorkspaceProjectSelector
 from DITWorkstation.Views.Widgets.empty_state import (
@@ -60,6 +61,13 @@ class ShootingLogView(RefreshOnShowView):
         self.current_log_id: str = None
         self._pending_asset_ids: list[str] = []
         self._logs = []
+        self._pending_focus_log_id: str | None = None
+        self._logs_vm = TaskViewModel(self)
+        self._logs_vm.finished.connect(self._on_logs_loaded)
+        self._project_assets_vm = TaskViewModel(self)
+        self._project_assets_vm.finished.connect(self._on_project_assets_loaded)
+        self._linked_assets_vm = TaskViewModel(self)
+        self._linked_assets_vm.finished.connect(self._on_linked_assets_loaded)
         self._project_provider = project_provider
         self._setup_ui()
         get_data_bus().data_changed.connect(self._on_data_changed)
@@ -454,21 +462,64 @@ class ShootingLogView(RefreshOnShowView):
     def _load_logs(self):
         if not self.current_project:
             return
-        logs = self.db_service.get_shooting_logs(self.current_project.project_id)
+        project_id = self.current_project.project_id
+        if self._logs_vm.is_running():
+            return
+        self._logs_vm.start(
+            self._get_logs_for_project,
+            project_id,
+            task_name="加载拍摄日志",
+        )
+
+    def _get_logs_for_project(self, project_id):
+        return project_id, self.db_service.get_shooting_logs(project_id)
+
+    @Slot(object)
+    def _on_logs_loaded(self, result):
+        project_id, logs = result
+        if not self.current_project or self.current_project.project_id != project_id:
+            if self.current_project:
+                self._load_logs()
+            return
         self._logs = logs
         self.log_table.setRowCount(len(logs))
         sync_empty_state(self.log_table)
-        for i, log in enumerate(logs):
-            self.log_table.setItem(i, 0, QTableWidgetItem(log.scene))
-            self.log_table.setItem(i, 1, QTableWidgetItem(log.shot))
-            self.log_table.setItem(i, 2, QTableWidgetItem(log.take))
-            self.log_table.setItem(i, 3, QTableWidgetItem(log.description))
-            self.log_table.setItem(i, 4, QTableWidgetItem(log.camera))
-            self.log_table.setItem(
-                i, 5, QTableWidgetItem(log.created_at.strftime("%m-%d %H:%M"))
-            )
-            # 存储log_id
-            self.log_table.item(i, 0).setData(Qt.UserRole, log.log_id)
+
+        def render_chunk(start):
+            end = min(start + 200, len(logs))
+            for row, log in enumerate(logs[start:end], start=start):
+                self.log_table.setItem(row, 0, QTableWidgetItem(log.scene))
+                self.log_table.setItem(row, 1, QTableWidgetItem(log.shot))
+                self.log_table.setItem(row, 2, QTableWidgetItem(log.take))
+                self.log_table.setItem(row, 3, QTableWidgetItem(log.description))
+                self.log_table.setItem(row, 4, QTableWidgetItem(log.camera))
+                self.log_table.setItem(
+                    row, 5, QTableWidgetItem(log.created_at.strftime("%m-%d %H:%M"))
+                )
+                self.log_table.item(row, 0).setData(Qt.UserRole, log.log_id)
+            if end < len(logs):
+                QTimer.singleShot(0, lambda: render_chunk(end))
+                return
+            self._focus_pending_log()
+
+        render_chunk(0)
+
+    def _focus_pending_log(self):
+        if self._pending_focus_log_id:
+            for row, log in enumerate(self._logs):
+                if log.log_id == self._pending_focus_log_id:
+                    self.log_table.selectRow(row)
+                    self._pending_focus_log_id = None
+                    break
+
+    def focus_log(self, log_id: str):
+        """Select a log row opened from the operation log viewer."""
+        self._pending_focus_log_id = log_id
+        for row, log in enumerate(self._logs):
+            if log.log_id == log_id and self.log_table.item(row, 0) is not None:
+                self.log_table.selectRow(row)
+                self._pending_focus_log_id = None
+                return
 
     @safe_slot("添加日志失败")
     def _add_log(self):
@@ -682,19 +733,48 @@ class ShootingLogView(RefreshOnShowView):
         self._load_assets_for_log(log_id)
 
     def _load_assets_for_log(self, log_id: str):
-        assets = self.db_service.get_assets_by_log_id(log_id)
+        if self._linked_assets_vm.is_running():
+            return
+        self._linked_assets_vm.start(
+            self._get_linked_assets,
+            log_id,
+            task_name="加载关联素材",
+        )
+
+    def _get_linked_assets(self, log_id):
+        return log_id, self.db_service.get_assets_by_log_id(log_id)
+
+    @Slot(object)
+    def _on_linked_assets_loaded(self, result):
+        log_id, assets = result
+        if self.current_log_id != log_id:
+            return
         self.asset_table.setRowCount(len(assets))
         sync_empty_state(self.asset_table)
         self.asset_count_label.setText(f"共 {len(assets)} 个关联素材")
-        for i, asset in enumerate(assets):
-            self.asset_table.setItem(i, 0, QTableWidgetItem(asset.file_name))
-            self.asset_table.item(i, 0).setData(Qt.UserRole, asset.asset_id)
-            self.asset_table.setItem(i, 1, QTableWidgetItem(asset.file_type))
-            self.asset_table.setItem(
-                i, 2, QTableWidgetItem(format_size(asset.file_size))
-            )
-            self.asset_table.setItem(i, 3, QTableWidgetItem(asset.scene))
-            self.asset_table.setItem(i, 4, QTableWidgetItem(asset.shot))
+        self._render_assets_table(self.asset_table, assets, linked=True)
+
+    def _render_assets_table(self, table, assets, linked=False):
+        def render_chunk(start):
+            end = min(start + 200, len(assets))
+            for row, asset in enumerate(assets[start:end], start=start):
+                name_item = QTableWidgetItem(asset.file_name)
+                name_item.setData(Qt.UserRole, asset.asset_id)
+                table.setItem(row, 0, name_item)
+                table.setItem(row, 1, QTableWidgetItem(asset.file_type))
+                table.setItem(row, 2, QTableWidgetItem(format_size(asset.file_size)))
+                table.setItem(row, 3, QTableWidgetItem(asset.scene))
+                table.setItem(row, 4, QTableWidgetItem(asset.shot))
+                if not linked:
+                    status = "已关联" if asset.log_id else "未关联"
+                    status_item = QTableWidgetItem(status)
+                    if asset.log_id:
+                        status_item.setForeground(Qt.gray)
+                    table.setItem(row, 5, status_item)
+            if end < len(assets):
+                QTimer.singleShot(0, lambda: render_chunk(end))
+
+        render_chunk(0)
 
     def _on_asset_selection_changed(self):
         has_selection = len(self.asset_table.selectedItems()) > 0
@@ -940,30 +1020,32 @@ class ShootingLogView(RefreshOnShowView):
             self.proj_asset_count_label.setText("")
             return
 
-        assets = list(
-            self.db_service.iter_project_assets(self.current_project.project_id)
+        project_id = self.current_project.project_id
+        if self._project_assets_vm.is_running():
+            return
+        self._project_assets_vm.start(
+            self._get_project_assets,
+            project_id,
+            task_name="加载项目素材",
         )
+
+    def _get_project_assets(self, project_id):
+        return project_id, list(self.db_service.iter_project_assets(project_id))
+
+    @Slot(object)
+    def _on_project_assets_loaded(self, result):
+        project_id, assets = result
+        if not self.current_project or self.current_project.project_id != project_id:
+            if self.current_project:
+                self._load_project_assets()
+            return
         linked_count = sum(1 for a in assets if a.log_id)
         self.proj_asset_table.setRowCount(len(assets))
         sync_empty_state(self.proj_asset_table)
         self.proj_asset_count_label.setText(
             f"共 {len(assets)} 个素材（{linked_count} 已关联）"
         )
-        for i, asset in enumerate(assets):
-            name_item = QTableWidgetItem(asset.file_name)
-            name_item.setData(Qt.UserRole, asset.asset_id)
-            self.proj_asset_table.setItem(i, 0, name_item)
-            self.proj_asset_table.setItem(i, 1, QTableWidgetItem(asset.file_type))
-            self.proj_asset_table.setItem(
-                i, 2, QTableWidgetItem(format_size(asset.file_size))
-            )
-            self.proj_asset_table.setItem(i, 3, QTableWidgetItem(asset.scene))
-            self.proj_asset_table.setItem(i, 4, QTableWidgetItem(asset.shot))
-            status = "已关联" if asset.log_id else "未关联"
-            status_item = QTableWidgetItem(status)
-            if asset.log_id:
-                status_item.setForeground(Qt.gray)
-            self.proj_asset_table.setItem(i, 5, status_item)
+        self._render_assets_table(self.proj_asset_table, assets)
 
     def _on_proj_asset_selection_changed(self):
         has = len(self.proj_asset_table.selectedItems()) > 0

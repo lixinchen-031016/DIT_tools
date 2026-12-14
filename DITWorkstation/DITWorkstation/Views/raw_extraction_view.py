@@ -1,6 +1,6 @@
 """JPG筛选后RAW提取页面"""
 
-from PySide6.QtCore import Signal, Slot
+from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -63,6 +63,10 @@ class RawExtractionView(RefreshOnShowView):
         self._auto_import_vm.finished.connect(self._on_auto_import_finished)
         self._auto_import_vm.error.connect(self._on_auto_import_error)
         self._pending_import_result = None
+        self._match_scan_vm = TaskViewModel(self, task_store=self.db_service)
+        self._match_scan_vm.finished.connect(self._on_match_scan_finished)
+        self._match_scan_vm.error.connect(self._on_match_scan_error)
+        self._match_render_generation = 0
         self._setup_ui()
         self._progress_sig.connect(self._on_progress)
         # 项目切换由共享控件处理（broadcast_none=False 保留"不关联"语义）
@@ -250,32 +254,51 @@ class RawExtractionView(RefreshOnShowView):
             QMessageBox.warning(self, "提示", "请先选择JPG文件夹和RAW源文件夹")
             return
 
-        try:
-            jpg_files = self.service.scan_jpg_folder(jpg_folder)
-            raw_index = self.service.scan_raw_folder(raw_folder)
-            matches = self.service.match_raw_files(jpg_files, raw_index)
-            # 缓存最新扫描结果，供 _start_extraction 做覆盖冲突检测
-            self._last_matches = matches
+        if self._match_scan_vm.is_running():
+            return
+        self.scan_btn.setEnabled(False)
+        self.extract_btn.setEnabled(False)
+        self.status_label.setText("正在扫描并匹配文件…")
+        self._match_scan_vm.start(
+            self._scan_and_match, jpg_folder, raw_folder, task_name="扫描 RAW 匹配"
+        )
 
-            # 更新表格
-            self.result_table.setRowCount(len(matches))
-            sync_empty_state(self.result_table)
-            matched_count = 0
-            for i, (jpg, raw) in enumerate(matches):
-                self.result_table.setItem(i, 0, QTableWidgetItem(jpg.name))
+    def _scan_and_match(self, jpg_folder, raw_folder):
+        jpg_files = self.service.scan_jpg_folder(jpg_folder)
+        raw_index = self.service.scan_raw_folder(raw_folder)
+        return self.service.match_raw_files(jpg_files, raw_index)
+
+    @Slot(object)
+    def _on_match_scan_finished(self, matches):
+        self.scan_btn.setEnabled(True)
+        self._last_matches = matches
+        self._match_render_generation += 1
+        generation = self._match_render_generation
+        self.result_table.setSortingEnabled(False)
+        self.result_table.setRowCount(len(matches))
+        sync_empty_state(self.result_table)
+        matched_count = sum(1 for _jpg, raw in matches if raw)
+
+        def render_chunk(start):
+            if generation != self._match_render_generation:
+                return
+            end = min(start + 200, len(matches))
+            for row, (jpg, raw) in enumerate(matches[start:end], start=start):
+                self.result_table.setItem(row, 0, QTableWidgetItem(jpg.name))
                 if raw:
-                    self.result_table.setItem(i, 1, QTableWidgetItem(raw.name))
-                    # 状态列纯文字 + 语义色（§5.4 不用 emoji）
+                    self.result_table.setItem(row, 1, QTableWidgetItem(raw.name))
                     self.result_table.setItem(
-                        i, 2, self._make_status_item("已匹配", COLOR.SUCCESS)
+                        row, 2, self._make_status_item("已匹配", COLOR.SUCCESS)
                     )
-                    matched_count += 1
                 else:
-                    self.result_table.setItem(i, 1, QTableWidgetItem("-"))
+                    self.result_table.setItem(row, 1, QTableWidgetItem("-"))
                     self.result_table.setItem(
-                        i, 2, self._make_status_item("未找到", COLOR.DANGER)
+                        row, 2, self._make_status_item("未找到", COLOR.DANGER)
                     )
-
+            if end < len(matches):
+                QTimer.singleShot(0, lambda: render_chunk(end))
+                return
+            self.result_table.setSortingEnabled(True)
             self.match_label.setText(
                 f"共 {len(matches)} 个JPG文件，成功匹配 {matched_count} 个RAW文件"
             )
@@ -284,15 +307,14 @@ class RawExtractionView(RefreshOnShowView):
                 f"扫描完成: {matched_count}/{len(matches)} 匹配成功"
             )
 
-        except Exception as e:
-            import traceback
+        render_chunk(0)
 
-            show_error(
-                title="扫描错误",
-                description=str(e),
-                details=traceback.format_exc(),
-                parent=self,
-            )
+    @Slot(str)
+    def _on_match_scan_error(self, error):
+        self.scan_btn.setEnabled(True)
+        self.extract_btn.setEnabled(False)
+        self.status_label.setText(f"扫描失败: {error}")
+        show_error(title="扫描错误", description=error, details=error, parent=self)
 
     def _start_extraction(self):
         output = self.output_edit.text()

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Signal, Slot
+from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -53,6 +53,10 @@ class RenameView(RefreshOnShowView):
         self.task_vm = TaskViewModel(self, task_store=self.db_service)
         self.task_vm.finished.connect(self._on_task_finished)
         self.task_vm.error.connect(self._on_rename_error)
+        self._preview_vm = TaskViewModel(self, task_store=self.db_service)
+        self._preview_vm.finished.connect(self._on_preview_ready)
+        self._preview_vm.error.connect(self._on_preview_error)
+        self._preview_generation = 0
         self._task_kind = None
         self._last_rename_id = None
         self._setup_ui()
@@ -212,19 +216,41 @@ class RenameView(RefreshOnShowView):
 
     def _scan_folder(self, path: str):
         """扫描文件夹并填充待重命名文件列表"""
+        if self._preview_vm.is_running():
+            return
+        self.preview_btn.setEnabled(False)
+        self.rename_btn.setEnabled(False)
+        self.status_panel.setVisible(True)
+        self.status_label.setVisible(True)
+        self.status_label.setText("正在扫描并生成预览…")
+        self._preview_vm.start(
+            self._scan_and_preview,
+            path,
+            self._get_rule(),
+            task_name="扫描重命名目录",
+        )
+
+    def _scan_and_preview(self, path: str, rule: RenameRule):
         folder = Path(path)
-        self.selected_files = [
-            str(f)
-            for f in sorted(folder.iterdir())
-            if f.is_file() and not f.name.startswith(".")
+        files = [
+            str(item)
+            for item in sorted(folder.iterdir())
+            if item.is_file() and not item.name.startswith(".")
         ]
-        self.rename_btn.setEnabled(len(self.selected_files) > 0)
-        self._preview()
+        return {
+            "files": files,
+            "pairs": self.rename_service.preview_rename(files, rule),
+        }
 
     def _on_show_refresh(self):
         """重新读取当前目录，避免切回页面后显示已过期的文件列表。"""
         path = self.folder_edit.text()
-        if path and not self.task_vm.is_running() and Path(path).is_dir():
+        if (
+            path
+            and not self.task_vm.is_running()
+            and not self._preview_vm.is_running()
+            and Path(path).is_dir()
+        ):
             self._scan_folder(path)
 
     def _get_rule(self) -> RenameRule:
@@ -244,14 +270,58 @@ class RenameView(RefreshOnShowView):
             QMessageBox.warning(self, "提示", "请先选择文件夹")
             return
 
-        rule = self._get_rule()
-        pairs = self.rename_service.preview_rename(self.selected_files, rule)
+        if self._preview_vm.is_running():
+            return
+        self.preview_btn.setEnabled(False)
+        self.rename_btn.setEnabled(False)
+        self._preview_vm.start(
+            self._preview_files,
+            list(self.selected_files),
+            self._get_rule(),
+            task_name="生成重命名预览",
+        )
 
+    def _preview_files(self, files, rule):
+        return {
+            "files": files,
+            "pairs": self.rename_service.preview_rename(files, rule),
+        }
+
+    @Slot(object)
+    def _on_preview_ready(self, result):
+        self.selected_files = result["files"]
+        pairs = result["pairs"]
+        self.preview_btn.setEnabled(True)
+        self.rename_btn.setEnabled(bool(self.selected_files))
+        self.status_panel.setVisible(False)
+        self._preview_generation += 1
+        generation = self._preview_generation
+        self.preview_table.setSortingEnabled(False)
         self.preview_table.setRowCount(len(pairs))
         sync_empty_state(self.preview_table)
-        for i, (old, new) in enumerate(pairs):
-            self.preview_table.setItem(i, 0, QTableWidgetItem(Path(old).name))
-            self.preview_table.setItem(i, 1, QTableWidgetItem(Path(new).name))
+
+        def render_chunk(start):
+            if generation != self._preview_generation:
+                return
+            end = min(start + 200, len(pairs))
+            for row, (old, new) in enumerate(pairs[start:end], start=start):
+                self.preview_table.setItem(row, 0, QTableWidgetItem(Path(old).name))
+                self.preview_table.setItem(row, 1, QTableWidgetItem(Path(new).name))
+            if end < len(pairs):
+                QTimer.singleShot(0, lambda: render_chunk(end))
+            else:
+                self.preview_table.setSortingEnabled(True)
+
+        render_chunk(0)
+
+    @Slot(str)
+    def _on_preview_error(self, error):
+        self.preview_btn.setEnabled(True)
+        self.rename_btn.setEnabled(bool(self.selected_files))
+        self.status_panel.setVisible(False)
+        show_error(
+            title="扫描或预览失败", description=error, details=error, parent=self
+        )
 
     @safe_slot("重命名失败")
     def _execute_rename(self):

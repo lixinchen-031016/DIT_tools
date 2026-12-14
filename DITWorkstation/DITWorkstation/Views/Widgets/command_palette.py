@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from DITWorkstation.App.feature_flags import is_enabled
+from DITWorkstation.App.feature_flags import is_enabled, is_nav_enabled
 from DITWorkstation.App.session_context import (
     set_current_project,
     set_current_workspace,
@@ -235,6 +235,8 @@ class CommandPalette(QDialog):
         self.result_list.clear()
         self._all_items = []
         for label, key in self.NAVIGATION_ACTIONS:
+            if not is_nav_enabled(key):
+                continue
             self._all_items.append({"type": "nav", "label": label, "key": key})
         for label, key in self.RUN_ACTIONS:
             if key == "open_report" and not is_enabled("report"):
@@ -355,6 +357,8 @@ class CommandPalette(QDialog):
                     parent = self.parent()
                     if parent and hasattr(parent, "_select_stack_index"):
                         parent._select_stack_index(idx)
+                else:
+                    self.search_input.setPlaceholderText("此页面在当前功能模式下不可用")
         except Exception as exc:
             logger.warning(f"命令面板执行失败: {exc}")
             self.close()

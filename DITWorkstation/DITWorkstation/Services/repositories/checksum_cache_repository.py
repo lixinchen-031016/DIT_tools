@@ -1,12 +1,14 @@
 """Persistent checksum cache storage."""
 
 import logging
+import threading
 
 from DITWorkstation.Utils import now_local
 
 from .base_repository import BaseRepository
 
 logger = logging.getLogger(__name__)
+_PRUNE_EVERY_WRITES = 256
 
 
 class ChecksumCacheRepository(BaseRepository):
@@ -55,6 +57,11 @@ class ChecksumCacheRepository(BaseRepository):
     ) -> None:
         limit = max(1, int(limit))
         now = now_local().isoformat()
+        with self._prune_lock:
+            self._writes_since_prune += 1
+            should_prune = self._writes_since_prune >= _PRUNE_EVERY_WRITES
+            if should_prune:
+                self._writes_since_prune = 0
         try:
             with self._transaction() as conn:
                 conn.execute(
@@ -63,13 +70,15 @@ class ChecksumCacheRepository(BaseRepository):
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (file_path, file_size, mtime_ns, algorithm, hash_value, now),
                 )
-                conn.execute(
-                    "DELETE FROM checksum_cache WHERE rowid IN ("
-                    "SELECT rowid FROM checksum_cache ORDER BY accessed_at ASC, rowid ASC "
-                    "LIMIT MAX(0, (SELECT COUNT(*) FROM checksum_cache) - ?)"
-                    ")",
-                    (limit,),
-                )
+                if should_prune:
+                    conn.execute(
+                        "DELETE FROM checksum_cache WHERE rowid IN ("
+                        "SELECT rowid FROM checksum_cache "
+                        "ORDER BY accessed_at ASC, rowid ASC "
+                        "LIMIT MAX(0, (SELECT COUNT(*) FROM checksum_cache) - ?)"
+                        ")",
+                        (limit,),
+                    )
         except Exception as exc:
             logger.debug("校验和缓存操作失败: %s", exc)
             return
@@ -91,3 +100,8 @@ class ChecksumCacheRepository(BaseRepository):
         except Exception as exc:
             logger.debug("校验和缓存计数失败: %s", exc)
             return 0
+
+    def __init__(self, database):
+        super().__init__(database)
+        self._prune_lock = threading.Lock()
+        self._writes_since_prune = 0

@@ -595,7 +595,55 @@ class MainWindow(QMainWindow):
         """打开日志查看器对话框。"""
         from DITWorkstation.Views.Widgets.log_viewer_dialog import LogViewerDialog
 
-        LogViewerDialog(self).exec()
+        dialog = LogViewerDialog(self)
+
+        def open_object(object_type: str, object_id: str):
+            dialog.accept()
+            self._open_logged_object(object_type, object_id)
+
+        dialog.object_requested.connect(open_object)
+        dialog.exec()
+
+    def _open_logged_object(self, object_type: str, object_id: str):
+        """从操作日志定位关联项目或素材。"""
+        db_service = get_db_service()
+        if object_type in {"project", "projects"}:
+            project = db_service.get_project(object_id)
+            if project is not None:
+                set_current_project(project.project_id)
+                self._navigate_to("dashboard")
+                return
+        elif object_type in {"asset", "media_asset"}:
+            asset = db_service.get_media_asset(object_id)
+            if asset is not None:
+                set_current_project(asset.project_id)
+                self._navigate_to("library")
+                view = self.library_view
+                if view is not None:
+                    view.focus_asset(asset.asset_id)
+                return
+        elif object_type in {"log", "shooting_log"}:
+            log = db_service.get_shooting_log(object_id)
+            if log is not None:
+                set_current_project(log.project_id)
+                self._navigate_to("library")
+                view = self.library_view
+                if view is not None:
+                    view.show_shooting_log_tab()
+                    if view.log_view is not None:
+                        view.log_view.focus_log(log.log_id)
+                return
+        elif object_type in {"backup_job", "backup"}:
+            job = db_service.get_backup_job(object_id)
+            if job is not None:
+                if job.get("project_id"):
+                    set_current_project(job["project_id"])
+                self._navigate_to("backup")
+                view = self.backup_view
+                if view is not None:
+                    view.focus_backup_job(object_id)
+                return
+        logger.info(f"日志关联对象无法打开: {object_type}/{object_id}")
 
     def open_report_dialog(self):
         """打开报告生成对话框（工作台动作；供命令面板等入口复用）。"""
@@ -725,8 +773,8 @@ class MainWindow(QMainWindow):
         task_models = {
             "backup": ("task_vm", "_post_backup_vm"),
             "import": ("task_vm",),
-            "raw": ("task_vm", "_auto_import_vm"),
-            "rename": ("task_vm",),
+            "raw": ("task_vm", "_auto_import_vm", "_match_scan_vm"),
+            "rename": ("task_vm", "_preview_vm"),
             "dashboard": ("task_vm",),
             "library": ("_page_vm", "_export_vm"),
         }

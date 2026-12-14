@@ -33,13 +33,15 @@ class EventBus(QObject):
     """
 
     data_changed = Signal(str)
+    data_changed_with_source = Signal(str, object)
     # 全局当前项目切换信号：参数为 project_id（None 表示清除选择）
     project_focus_changed = Signal(object)
     # 全局当前工作区切换信号：参数为 workspace_id（None 表示清除选择）
     workspace_focus_changed = Signal(object)
 
-    def emit_data_changed(self, event: str = "all"):
+    def emit_data_changed(self, event: str = "all", source=None):
         self.data_changed.emit(event)
+        self.data_changed_with_source.emit(event, source)
 
     def emit_project_focus_changed(self, project_id):
         self.project_focus_changed.emit(project_id)

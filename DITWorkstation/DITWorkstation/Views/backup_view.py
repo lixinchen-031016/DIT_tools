@@ -641,6 +641,15 @@ class BackupView(RefreshOnShowView):
                     item.setData(Qt.UserRole, raw["job_id"])
                 self.history_table.setItem(row, col, item)
 
+    def focus_backup_job(self, job_id: str):
+        """Select a backup job row opened from the operation log viewer."""
+        for row in range(self.history_table.rowCount()):
+            item = self.history_table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == job_id:
+                self.history_table.selectRow(row)
+                self.history_table.scrollToItem(item)
+                return
+
     def _on_history_selection_changed(self):
         """选中历史作业 → 显示失败文件列表并启用重试按钮。"""
         self.retry_btn.setEnabled(False)

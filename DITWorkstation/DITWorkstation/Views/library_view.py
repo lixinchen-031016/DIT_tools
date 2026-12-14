@@ -336,6 +336,7 @@ class LibraryView(RefreshOnShowView):
         self._search_generation = 0
         self._requested_page = 0
         self._pending_search = None
+        self._pending_focus_asset_id: str | None = None
         self._timeline_period = (None, None)
 
         # 列表与详情状态
@@ -361,7 +362,7 @@ class LibraryView(RefreshOnShowView):
         self.selector.project_changed.connect(self._on_project_changed)
         self.selector.workspace_changed.connect(self._on_workspace_changed)
         try:
-            get_data_bus().data_changed.connect(self._on_data_changed)
+            get_data_bus().data_changed_with_source.connect(self._on_data_changed)
         except Exception as e:
             logger.warning(f"素材库连接 data_bus 失败: {e}")
 
@@ -1073,8 +1074,19 @@ class LibraryView(RefreshOnShowView):
             return
         self.main_tabs.setCurrentWidget(self.log_page)
 
+    def focus_asset(self, asset_id: str):
+        """Search for and select an asset opened from the operation log."""
+        asset = self.db_service.get_media_asset(asset_id)
+        if asset is None:
+            return
+        self._pending_focus_asset_id = asset_id
+        self.keyword_edit.setText(asset.file_name)
+        self._search()
+
     @Slot(str)
-    def _on_data_changed(self, event: str):
+    def _on_data_changed(self, event: str, source=None):
+        if source is self:
+            return
         if event in ("assets_changed", "logs_changed", "all"):
             if self.asset_model.rowCount() > 0:
                 self.stale_banner.setText(
@@ -1246,6 +1258,12 @@ class LibraryView(RefreshOnShowView):
         if project_id and self._page == 0:
             self._missing_scan_pending = True
         self._display_results(result["results"], self._total, self._page, total_pages)
+        if self._pending_focus_asset_id:
+            for row, asset in enumerate(self._assets):
+                if asset.asset_id == self._pending_focus_asset_id:
+                    self.asset_table.selectRow(row)
+                    self._pending_focus_asset_id = None
+                    break
         if project_id and self._page == 0:
             self._start_missing_file_scan(project_id)
 
@@ -1707,7 +1725,7 @@ class LibraryView(RefreshOnShowView):
             logger.warning(f"记录评级操作日志失败: {e}")
         self._sync_xmp_sidecar()
         try:
-            get_data_bus().emit_data_changed("assets_changed")
+            get_data_bus().emit_data_changed("assets_changed", source=self)
         except Exception as e:
             logger.warning(f"广播 assets_changed 失败: {e}")
 
@@ -1934,7 +1952,7 @@ class LibraryView(RefreshOnShowView):
 
     def _broadcast_assets_changed(self):
         try:
-            get_data_bus().emit_data_changed("assets_changed")
+            get_data_bus().emit_data_changed("assets_changed", source=self)
         except Exception as e:
             logger.warning(f"广播 assets_changed 失败: {e}")
 

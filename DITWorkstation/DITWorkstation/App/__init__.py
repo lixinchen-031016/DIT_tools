@@ -88,6 +88,9 @@ class AppConfig:
     # 否则更换数据库目录后，settings.json 写入新目录，下次启动时应用在
     # 默认目录里读不到新配置，导致「修改数据库存放点」不生效。
     settings_dir: Path = field(default_factory=_resolve_data_dir)
+    _writable_dir_cache: dict[Path, Path] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def effective_db_dir(self) -> Path:
@@ -108,11 +111,14 @@ class AppConfig:
         """
         return self._writable_dir_or_fallback(self.settings_dir)
 
-    @staticmethod
-    def _writable_dir_or_fallback(target: Path) -> Path:
+    def _writable_dir_or_fallback(self, target: Path) -> Path:
         """检查目标目录是否可写，否则依次回退到 ~/.ditworkstation、系统临时目录"""
         import tempfile
 
+        target = Path(target).expanduser()
+        cached = self._writable_dir_cache.get(target)
+        if cached is not None:
+            return cached
         candidates = [target, Path.home() / ".ditworkstation"]
         for cand in candidates:
             try:
@@ -122,12 +128,14 @@ class AppConfig:
                     dir=str(cand), prefix=".dit-write-", delete=True
                 ):
                     pass
+                self._writable_dir_cache[target] = cand
                 return cand
             except (PermissionError, OSError):
                 continue
         # 所有标准路径都不可写，回退到系统临时目录
         fallback = Path(tempfile.gettempdir()) / "DITWorkstation"
         fallback.mkdir(parents=True, exist_ok=True)
+        self._writable_dir_cache[target] = fallback
         return fallback
 
     # 校验和配置

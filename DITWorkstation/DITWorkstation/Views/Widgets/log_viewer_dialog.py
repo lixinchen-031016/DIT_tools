@@ -336,13 +336,17 @@ class LogViewerDialog(QDialog):
 
     def _request_selected_object(self, *_args):
         operation = self._selected_operation()
-        if not operation or not operation.get("object_id"):
+        if not operation:
             self.info_label.setText("此记录没有关联对象。")
             return
-        object_type, object_id = (
-            operation.get("object_type", ""),
-            operation["object_id"],
-        )
+        object_type = operation.get("object_type", "")
+        object_id = operation.get("object_id", "")
+        if not object_id and operation.get("project_id"):
+            object_type = "project"
+            object_id = operation["project_id"]
+        if not object_id:
+            self.info_label.setText("此记录没有关联对象。")
+            return
         from PySide6.QtWidgets import QApplication
 
         QApplication.clipboard().setText(object_id)
