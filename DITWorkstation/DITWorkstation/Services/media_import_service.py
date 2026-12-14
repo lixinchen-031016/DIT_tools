@@ -334,7 +334,10 @@ class MediaImportService:
             if inserted != len(assets):
                 failed_assets = {asset.asset_id for asset in assets}
                 for detail in details:
-                    if detail.get("asset_id") in failed_assets or detail.get("status") == "imported":
+                    if (
+                        detail.get("asset_id") in failed_assets
+                        or detail.get("status") == "imported"
+                    ):
                         detail["status"] = "failed"
                         detail["error"] = insert_error
                 failed += len(assets)

@@ -323,9 +323,7 @@ class RenameView(RefreshOnShowView):
             if unmatched:
                 msg += f"，{unmatched} 个未入库（仅文件系统重命名）"
         if self.rename_service.last_errors:
-            msg += "\n\n失败详情：\n" + "\n".join(
-                self.rename_service.last_errors[:10]
-            )
+            msg += "\n\n失败详情：\n" + "\n".join(self.rename_service.last_errors[:10])
             QMessageBox.warning(self, "重命名部分完成", msg)
         else:
             QMessageBox.information(self, "重命名完成", msg)

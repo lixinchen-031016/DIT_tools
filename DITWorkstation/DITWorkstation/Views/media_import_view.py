@@ -818,7 +818,9 @@ class MediaImportView(RefreshOnShowView):
             task_name="扫描媒体目录",
         )
 
-    def _scan_media_folder(self, folder, recursive, include_images, include_videos, include_raw):
+    def _scan_media_folder(
+        self, folder, recursive, include_images, include_videos, include_raw
+    ):
         files = self.import_service.scan_media_folder(
             folder,
             recursive=recursive,
@@ -1289,7 +1291,10 @@ class MediaImportView(RefreshOnShowView):
                 main_window = self.window()
                 backup_idx = get_nav_index("backup")
                 # 目标页未激活时 get_nav_index 返回 None，禁止传给 setCurrentRow
-                if hasattr(main_window, "_select_stack_index") and backup_idx is not None:
+                if (
+                    hasattr(main_window, "_select_stack_index")
+                    and backup_idx is not None
+                ):
                     main_window._select_stack_index(backup_idx)
             except Exception as e:
                 logger.warning(f"跳转备份视图失败: {e}")

@@ -417,7 +417,9 @@ class ArchiveService:
                         if cancel_check and cancel_check():
                             raise InterruptedError("恢复已取消")
                         if progress_callback:
-                            progress_callback(i, total, f"恢复: {d.get('file_name', '')}")
+                            progress_callback(
+                                i, total, f"恢复: {d.get('file_name', '')}"
+                            )
 
                         file_path = d.get("file_path", "")
                         archive_file = d.get("archive_file", "")
@@ -444,7 +446,9 @@ class ArchiveService:
                             camera_make=d.get("camera_make", ""),
                             camera_model=d.get("camera_model", ""),
                             backup_locations=d.get("backup_locations", []),
-                            log_id=old_log_to_new.get(old_log_id) if old_log_id else None,
+                            log_id=old_log_to_new.get(old_log_id)
+                            if old_log_id
+                            else None,
                             is_working_copy=bool(d.get("is_working_copy", False)),
                             original_path=d.get("original_path", ""),
                             width=d.get("width", 0),
@@ -459,12 +463,16 @@ class ArchiveService:
                         )
                         if d.get("date_imported"):
                             try:
-                                asset.date_imported = datetime.fromisoformat(d["date_imported"])
+                                asset.date_imported = datetime.fromisoformat(
+                                    d["date_imported"]
+                                )
                             except ValueError:
                                 pass
                         if d.get("date_taken"):
                             try:
-                                asset.date_taken = datetime.fromisoformat(d["date_taken"])
+                                asset.date_taken = datetime.fromisoformat(
+                                    d["date_taken"]
+                                )
                             except ValueError:
                                 pass
                         self.db_service.add_media_asset(asset)
