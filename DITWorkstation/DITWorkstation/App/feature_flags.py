@@ -83,13 +83,14 @@ class UsagePreset:
     feature_policy: FeaturePolicy
 
 
-# 个人模式保留的导航项（顺序与 NAV_ITEMS 一致：dashboard/import/backup/raw/rename/library）
+# 个人模式保留的导航项（顺序与 NAV_ITEMS 一致）。
 # 拍摄日志已并入素材库的「场记」标签页，由 _TEAM_ONLY_FEATURES 的 shooting_log 控制显隐。
 PERSONAL_NAV_KEYS = (
     "dashboard",
     "import",
     "backup",
     "raw",
+    "photo_adjust",
     "rename",
     "library",
 )

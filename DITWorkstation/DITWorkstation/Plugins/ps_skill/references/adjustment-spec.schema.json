@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/ps-skill/adjustment-spec.schema.json",
+  "title": "ps-skill Camera Raw / Lightroom Classic 共用参数调整请求",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "absolute",
+            "relative"
+          ],
+          "description": "默认调整模式：absolute 为绝对值，relative 为相对增量。"
+        },
+        "changes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/change"
+          },
+          "description": "参数 key 或 XMP 字段名到新值/增量的映射。"
+        }
+      },
+      "required": [
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/change"
+      }
+    },
+    {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "parameter": {
+            "type": "string",
+            "description": "参数 key、 中文名或 XMP 字段名。"
+          },
+          "value": {
+            "$ref": "#/$defs/change"
+          },
+          "mode": {
+            "enum": [
+              "absolute",
+              "relative"
+            ],
+            "description": "本条参数的调整模式。"
+          }
+        },
+        "required": [
+          "parameter"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "$defs": {
+    "change": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "value": {},
+            "delta": {},
+            "mode": {
+              "enum": [
+                "absolute",
+                "relative"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ],
+      "description": "可直接传数值、字符串、布尔值，或使用 value/delta/mode 对象。"
+    }
+  },
+  "description": "用于把自然语言调整需求转换为确定性的 Camera Raw / Lightroom Classic 共用参数修改；key 与 XMP 字段两端一致，仅 DNG 边界、术语别名与报告提示不同。"
+}

@@ -119,7 +119,11 @@ a = Analysis(
     pathex=[str(PROJECT_ROOT / "DITWorkstation")],
     binaries=_collect_mediainfo_binaries(),
     # 随包分发用户手册（帮助菜单「用户手册...」在应用内渲染）
-    datas=[(str(PROJECT_ROOT / "DITWorkstation" / "docs"), "docs")],
+    datas=[
+        (str(PROJECT_ROOT / "DITWorkstation" / "docs"), "docs"),
+        (str(PROJECT_ROOT / "DITWorkstation" / "DITWorkstation" / "Plugins" / "ps_skill"),
+         "DITWorkstation/Plugins/ps_skill"),
+    ],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

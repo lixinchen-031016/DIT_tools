@@ -114,14 +114,14 @@ def test_old_settings_without_usage_mode_stays_team():
 def test_team_mode_activates_all_nav_items():
     active = get_active_nav_items()
     assert [k for k, _, _ in active] == [k for k, _, _ in NAV_ITEMS]
-    assert len(active) == 6
+    assert len(active) == 7
 
 
-def test_personal_mode_activates_six_nav_items(monkeypatch):
+def test_personal_mode_activates_seven_nav_items(monkeypatch):
     monkeypatch.setattr(config, "usage_mode", "personal")
     active = get_active_nav_items()
     assert [k for k, _, _ in active] == list(PERSONAL_NAV_KEYS)
-    assert len(active) == 6
+    assert len(active) == 7
     # 顺序必须与 NAV_ITEMS 中的相对顺序一致
     full_order = [k for k, _, _ in NAV_ITEMS]
     assert [k for k in full_order if k in PERSONAL_NAV_KEYS] == list(PERSONAL_NAV_KEYS)
@@ -143,7 +143,7 @@ def test_is_nav_enabled(monkeypatch):
 
 def test_get_nav_index_uses_active_list(monkeypatch):
     """get_nav_index 基于激活列表：log/report 返回 None，raw 索引前移。"""
-    # 团队模式：raw=3, rename=4, library=5
+    # 团队模式：raw=3, photo_adjust=4, rename=5, library=6
     assert get_nav_index("log") is None
     assert get_nav_index("raw") == 3
     assert get_nav_index("nonexistent") is None
@@ -151,9 +151,9 @@ def test_get_nav_index_uses_active_list(monkeypatch):
     monkeypatch.setattr(config, "usage_mode", "personal")
     assert get_nav_index("log") is None
     assert get_nav_index("report") is None
-    # 个人模式激活列表：dashboard=0 import=1 backup=2 raw=3 rename=4 library=5
+    # 个人模式激活列表：dashboard=0 import=1 backup=2 raw=3 photo_adjust=4 rename=5 library=6
     assert get_nav_index("raw") == 3
-    assert get_nav_index("library") == 5
+    assert get_nav_index("library") == 6
     assert get_active_nav_index("backup") == 2
 
 

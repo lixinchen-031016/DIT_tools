@@ -1,0 +1,2414 @@
+{
+  "version": 2,
+  "description": "ps-skill 双目标（Photoshop Camera Raw + Lightroom Classic）可调参数目录。XMP 名称对应 Camera Raw / Lightroom 共用的根级 crs: 属性。",
+  "unsupported": [
+    "局部画笔/线性渐变/径向渐变/主体蒙版等结构化 MaskGroupBasedCorrections",
+    "修复画笔、污点去除与 AI Masks 的几何数据",
+    "非根级 Look/RGBTable 等复杂预设数据"
+  ],
+  "shared_engine": "Camera Raw 与 Lightroom Classic 共用同一套 Camera Raw 渲染引擎和 crs: XMP 命名空间。全局标量调整（基本、曲线、细节、混色器、颜色分级、效果、光学、几何、校准、裁剪）的 XMP 字段与范围两端一致；差异集中在传输与操作路径（DNG/目录权威/回读方式）、少量 UI 术语，以及自动调整开关的持久化语义。",
+  "targets": {
+    "camera-raw": {
+      "display_name": "Photoshop 内置 Camera Raw (ACR)",
+      "support": "原生支持",
+      "transport": "专有 RAW 使用同目录 <文件名>.xmp sidecar；DNG/JPEG/TIFF 默认把设置嵌入文件本身（DNG 可在 Camera Raw 首选项中改为 sidecar 存储）。",
+      "read_path": "在 Photoshop 或 Bridge 中打开 RAW 时自动读取同目录 sidecar；Camera Raw 首选项需把“将图像设置存储于”设为“附属 .XMP 文件”。",
+      "write_path": "在 Camera Raw 中点“完成/存储”会回写 sidecar；单独的 Camera Raw 滤镜（滤镜 > Camera Raw 滤镜）作用于像素图层，不读取 RAW sidecar。",
+      "preset_roots": "CameraRaw/Settings 共享目录（macOS/Windows/Linux 路径见 platforms.md）。",
+      "notes": [
+        "支持 crs:AutoTone 作为持久自动调整开关。",
+        "蒙版/画笔/修复等结构化数据存放在 sidecar 的 MaskGroupBasedCorrections 等节点，不属于标量参数范围。"
+      ]
+    },
+    "lightroom-classic": {
+      "display_name": "Lightroom Classic (LrC)",
+      "support": "原生支持（本地目录工作流）",
+      "transport": "专有 RAW 使用同目录 <文件名>.xmp sidecar；DNG/JPEG/TIFF/PSD 的 XMP 嵌入文件本身，不读取 .xmp sidecar。",
+      "read_path": "新照片导入时自动读取 sidecar；已在目录中的照片必须执行“元数据 > 从文件读取元数据”（Metadata > Read Metadata from File），外部 sidecar 修改不会自动生效。",
+      "write_path": "目录数据库（.lrcat）是权威来源；需在“目录设置 > 元数据”勾选“自动将更改写入 XMP”，或手动“将元数据保存到文件”。LrC 15.0+ 对含蒙版/AI 的重编辑会额外生成同名 .acr sidecar，需与 .xmp 一并保留。",
+      "preset_roots": "CameraRaw/Settings（与 Camera Raw 共享，LrC 7.3+），以及旧版 Develop Presets / Settings 目录（--target lightroom-classic 会一并搜索）。",
+      "notes": [
+        "没有与 Camera Raw 等价的持久 crs:AutoTone 字段：基本面板的“自动”是一次性计算并写入滑块的动作；sidecar 里的 AutoTone 可能被忽略或被当作一次自动步骤。需要确定性结果时显式写入曝光/高光/阴影等滑块。",
+        "界面为“修改照片”模块：Upright 在“变换”面板，配置文件/去边在“镜头校正”面板，暗角/颗粒在“效果”面板。",
+        "目录中已有编辑时，从文件读取元数据会覆盖目录内设置，冲突方向必须先确认。"
+      ]
+    },
+    "lightroom-cloud": {
+      "display_name": "Lightroom 云端版（desktop 云目录 / mobile / web）",
+      "support": "不支持本技能的 sidecar 流程",
+      "transport": "云端目录编辑不落地为本地 sidecar；桌面版仅“本地 (Local)”标签页会对原始文件旁的 sidecar 读写，且功能受限。",
+      "notes": [
+        "不要把本技能生成的 sidecar 当作云端 Lightroom 的编辑入口，云端图库不会自动吸收它。",
+        "需要批量 sidecar 交付时改用 Lightroom Classic；云端版可在 Lightroom 中导入 XMP 预设后手动应用。"
+      ]
+    }
+  },
+  "compat_overrides": {
+    "auto_tone": {
+      "camera_raw": "native",
+      "lightroom_classic": "advisory",
+      "note": "Camera Raw 将 crs:AutoTone 作为持久自动调整开关；Lightroom Classic 不保证持久化该属性，读取 sidecar 时可能忽略或当作一次性自动调整。双端确定性结果请显式设置曝光/高光/阴影/白色/黑色滑块，或使用 --no-auto。"
+    },
+    "camera_profile": {
+      "camera_raw": "native",
+      "lightroom_classic": "native",
+      "note": "双端统一默认 Adobe Standard；实测 Lightroom Classic 16.0.1 读取 Adobe Color 后回写为 Adobe Standard，统一后消除该差异。更旧版本和无 Adobe Standard 的相机文件可显式改用 Camera Standard；Adobe Color 仅在确认目标两端都原样支持时手动指定。"
+    },
+    "perspective_upright": {
+      "camera_raw": "native",
+      "lightroom_classic": "native",
+      "note": "字段与 0-5 取值两端一致；Camera Raw 位于“几何”面板，Lightroom Classic 位于“变换”面板。Guided(5) 依赖交互引导线，批量写入 sidecar 后仍需在界面确认。"
+    },
+    "split_toning_balance": {
+      "camera_raw": "legacy",
+      "lightroom_classic": "legacy",
+      "note": "旧版分离色调字段；Lightroom Classic 7.3+/Camera Raw 11+ 两端均使用 ColorGrade* 字段。属于版本差异而非应用差异。"
+    }
+  },
+  "target_differences": {
+    "parameters": [
+      {
+        "item": "全局标量参数（basic / curve / detail / color_mixer / color_grading / effects / optics / geometry / calibration / crop）",
+        "difference": "两端完全共用同一 crs: 字段与取值范围，key 无需按目标改写。"
+      },
+      {
+        "item": "auto_tone（crs:AutoTone）",
+        "difference": "Camera Raw 为持久自动调整开关；Lightroom Classic 无等价持久字段，可能忽略或触发一次性自动调整。双端通用做法是显式写滑块数值。"
+      },
+      {
+        "item": "camera_profile（crs:CameraProfile）",
+        "difference": "技能统一默认 Adobe Standard（两端均原生支持）；实测 Lightroom Classic 16.0.1 会把 sidecar 中的 Adobe Color 归一为 Adobe Standard 回写，故不再以 Adobe Color 作为跨端基线。Adobe Color 需要 Camera Raw 11+ / LrC 7.3+，仅在确认两端一致时手动指定。"
+      },
+      {
+        "item": "颜色分级与分离色调",
+        "difference": "版本差异而非应用差异：Lightroom Classic 7.3+ 与 Camera Raw 11+ 都用 ColorGrade*；旧版用 SplitToning*。"
+      },
+      {
+        "item": "perspective_upright",
+        "difference": "取值 0-5 一致；Camera Raw 在“几何”面板，Lightroom Classic 在“变换”面板；Guided 依赖交互引导线。"
+      },
+      {
+        "item": "局部蒙版/AI 蒙版/修复画笔/点曲线",
+        "difference": "标量参数不支持：Camera Raw 写入 XMP 的结构化节点；Lightroom Classic 15.0+ 把重型蒙版/AI 数据写入额外 .acr sidecar，两端不能靠同一简单 sidecar 互换，应使用各自版本导出的原生预设。"
+      },
+      {
+        "item": "DNG / TIFF / JPEG / PSD",
+        "difference": "Lightroom Classic 把 XMP 嵌入文件本身且不读 .xmp sidecar；Camera Raw 默认也把 DNG 设置写入 DNG 本身（仅首选项设为 sidecar 时可读 .xmp）。技能默认跳过 DNG，避免改写原始文件。"
+      }
+    ],
+    "terminology": [
+      {
+        "item": "去薄雾 / Dehaze",
+        "difference": "Camera Raw 中文：去除薄雾/去薄雾；Lightroom Classic 中文：去朦胧（常见译名随版本略有差异，旧版在效果面板，7.3+ 在基本面板）。统一 key：crs:Dehaze。"
+      },
+      {
+        "item": "白色 / 黑色",
+        "difference": "Camera Raw：白色、黑色；Lightroom Classic：白色色阶、黑色色阶。统一 key：crs:Whites2012 / crs:Blacks2012。"
+      },
+      {
+        "item": "曝光",
+        "difference": "Camera Raw：曝光；Lightroom Classic：曝光度。统一 key：crs:Exposure2012。"
+      },
+      {
+        "item": "裁剪后晕影 / 裁剪后暗角",
+        "difference": "Camera Raw：裁剪后晕影；Lightroom Classic：效果 > 裁剪后暗角。统一 key：crs:PostCropVignette*。"
+      },
+      {
+        "item": "颗粒频率 / 粗糙度",
+        "difference": "Camera Raw 旧称颗粒频率，新版帮助与 Lightroom Classic 称粗糙度（Roughness）。统一 key：crs:GrainFrequency。"
+      },
+      {
+        "item": "锐化",
+        "difference": "Camera Raw：锐化（数量）；Lightroom Classic：锐化量。统一 key：crs:Sharpness。"
+      },
+      {
+        "item": "几何 / 变换（Upright）",
+        "difference": "Camera Raw：几何面板；Lightroom Classic：变换面板。统一 key：crs:PerspectiveUpright。"
+      },
+      {
+        "item": "光学 / 镜头校正",
+        "difference": "Camera Raw：光学面板；Lightroom Classic：镜头校正面板（配置文件、颜色去边）。共用 crs:LensProfileEnable、crs:AutoLateralCA、crs:Defringe*。"
+      },
+      {
+        "item": "自动调整 / 自动",
+        "difference": "Camera Raw 有持久 AutoTone 开关；Lightroom Classic 基本面板的“自动”是一次性按钮，无持久字段。"
+      }
+    ],
+    "operations": [
+      {
+        "item": "批量生效方式",
+        "difference": "Camera Raw：多选 RAW 打开即自动读取 sidecar；Lightroom Classic：导入时读取 sidecar，已导入照片需“从文件读取元数据”且会覆盖目录现有设置。"
+      },
+      {
+        "item": "外部修改回读",
+        "difference": "Camera Raw 每次打开 RAW 重新读取 sidecar；Lightroom Classic 以目录为权威，外部 sidecar 不会自动重读，开启自动写 XMP 时还可能被目录覆盖。"
+      },
+      {
+        "item": "写入回写",
+        "difference": "Camera Raw 在对话框内完成即回写 sidecar；Lightroom Classic 默认只写目录，需开启自动写 XMP 或手动保存元数据到文件。"
+      },
+      {
+        "item": "预设目录",
+        "difference": "两端共享 CameraRaw/Settings；Lightroom Classic 额外支持旧版 Develop Presets / Settings 目录，--target lightroom-classic 会一并搜索。"
+      },
+      {
+        "item": "视觉检查/打开方式",
+        "difference": "Camera Raw：psraw open 或 Photoshop/Bridge 打开；Lightroom Classic：导入目录后在“修改照片”模块查看，psraw open 不适用。"
+      },
+      {
+        "item": "视觉导出",
+        "difference": "可选导出扩展仅驱动 Photoshop Camera Raw 的界面存储；Lightroom Classic 请使用自身的“文件 > 导出”。"
+      }
+    ],
+    "limitations": [
+      "Lightroom 云端版（desktop 云目录 / mobile / web）不走本地 sidecar；仅桌面版 Local 标签页例外且能力有限。",
+      "DNG 不走 Lightroom sidecar；为保护原始 RAW 不被改写，技能默认跳过 DNG，不把 XMP 嵌入 DNG。",
+      "局部蒙版/AI 蒙版/修复无法用标量参数表达；Lightroom Classic 15.0+ 可能另生成 .acr sidecar，需一并保留，技能不创建或修改 .acr。",
+      "同一 crs: 字段不保证跨版本渲染逐像素一致；跨大版本先小批量验证，并优先使用目标版本导出的原生模板/预设。",
+      "技能只验证 sidecar 结构与参数约定，不启动 Adobe 应用渲染；实际渲染效果需在目标应用中确认。"
+    ]
+  },
+  "parameters": [
+    {
+      "key": "white_balance",
+      "xmp": "crs:WhiteBalance",
+      "name_zh": "白平衡",
+      "group": "white_balance",
+      "type": "enum",
+      "aliases": [
+        "白平衡",
+        "white balance"
+      ],
+      "default": "As Shot",
+      "high_frequency": true,
+      "relative_supported": true,
+      "values": {
+        "As Shot": [
+          "原照设置",
+          "as shot"
+        ],
+        "Auto": [
+          "自动",
+          "auto"
+        ],
+        "Custom": [
+          "自定义",
+          "custom"
+        ],
+        "Daylight": [
+          "日光",
+          "daylight"
+        ],
+        "Cloudy": [
+          "阴天",
+          "cloudy"
+        ],
+        "Shade": [
+          "阴影",
+          "shade"
+        ],
+        "Tungsten": [
+          "白炽灯",
+          "tungsten"
+        ],
+        "Fluorescent": [
+          "荧光灯",
+          "fluorescent"
+        ],
+        "Flash": [
+          "闪光灯",
+          "flash"
+        ]
+      },
+      "notes": "使用色温/色调时应设为 Custom。"
+    },
+    {
+      "key": "temperature",
+      "xmp": "crs:Temperature",
+      "name_zh": "色温",
+      "group": "white_balance",
+      "type": "number",
+      "aliases": [
+        "色温",
+        "temperature",
+        "temp"
+      ],
+      "default": 5500,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 2000,
+      "max": 50000,
+      "step": 1,
+      "unit": "K",
+      "format": "int",
+      "notes": "通常需同时设置白平衡为 Custom。"
+    },
+    {
+      "key": "tint",
+      "xmp": "crs:Tint",
+      "name_zh": "色调",
+      "group": "white_balance",
+      "type": "number",
+      "aliases": [
+        "色调",
+        "tint"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -150,
+      "max": 150,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "auto_tone",
+      "xmp": "crs:AutoTone",
+      "name_zh": "自动调整",
+      "group": "basic",
+      "type": "boolean",
+      "aliases": [
+        "自动调整",
+        "自动色调",
+        "auto tone",
+        "auto"
+      ],
+      "default": true,
+      "high_frequency": true,
+      "relative_supported": true,
+      "format": "bool_text",
+      "notes": "关闭后手动滑块更稳定，不会被 Auto 重算。"
+    },
+    {
+      "key": "exposure",
+      "xmp": "crs:Exposure2012",
+      "name_zh": "曝光",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "曝光",
+        "曝光补偿",
+        "exposure",
+        "曝光度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -5,
+      "max": 5,
+      "step": 0.05,
+      "unit": "EV",
+      "format": "signed_decimal_2"
+    },
+    {
+      "key": "contrast",
+      "xmp": "crs:Contrast2012",
+      "name_zh": "对比度",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "对比度",
+        "contrast"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "highlights",
+      "xmp": "crs:Highlights2012",
+      "name_zh": "高光",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "高光",
+        "highlights"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "shadows",
+      "xmp": "crs:Shadows2012",
+      "name_zh": "阴影",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "阴影",
+        "阴影细节",
+        "shadows"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "whites",
+      "xmp": "crs:Whites2012",
+      "name_zh": "白色",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "白色",
+        "白场",
+        "whites",
+        "白色色阶"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "blacks",
+      "xmp": "crs:Blacks2012",
+      "name_zh": "黑色",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "黑色",
+        "黑场",
+        "blacks",
+        "黑色色阶"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "texture",
+      "xmp": "crs:Texture",
+      "name_zh": "纹理",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "纹理",
+        "texture"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "clarity",
+      "xmp": "crs:Clarity2012",
+      "name_zh": "清晰度",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "清晰度",
+        "clarity"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "dehaze",
+      "xmp": "crs:Dehaze",
+      "name_zh": "去薄雾",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "去薄雾",
+        "除雾",
+        "dehaze",
+        "去朦胧",
+        "去除朦胧",
+        "朦胧"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "vibrance",
+      "xmp": "crs:Vibrance",
+      "name_zh": "自然饱和度",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "自然饱和度",
+        "鲜艳度",
+        "vibrance"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation",
+      "xmp": "crs:Saturation",
+      "name_zh": "饱和度",
+      "group": "basic",
+      "type": "number",
+      "aliases": [
+        "饱和度",
+        "saturation"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "parametric_shadows",
+      "xmp": "crs:ParametricShadows",
+      "name_zh": "曲线阴影",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "曲线阴影"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "parametric_darks",
+      "xmp": "crs:ParametricDarks",
+      "name_zh": "曲线暗调",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "曲线暗调"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "parametric_lights",
+      "xmp": "crs:ParametricLights",
+      "name_zh": "曲线亮调",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "曲线亮调"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "parametric_highlights",
+      "xmp": "crs:ParametricHighlights",
+      "name_zh": "曲线高光",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "曲线高光"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "parametric_shadow_split",
+      "xmp": "crs:ParametricShadowSplit",
+      "name_zh": "阴影分割",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "阴影分割"
+      ],
+      "default": 25,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "parametric_midtone_split",
+      "xmp": "crs:ParametricMidtoneSplit",
+      "name_zh": "中间调分割",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "中间调分割"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "parametric_highlight_split",
+      "xmp": "crs:ParametricHighlightSplit",
+      "name_zh": "高光分割",
+      "group": "tone_curve",
+      "type": "number",
+      "aliases": [
+        "高光分割"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "sharpness",
+      "xmp": "crs:Sharpness",
+      "name_zh": "锐化",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "锐化",
+        "锐化数量",
+        "sharpness",
+        "锐化量"
+      ],
+      "default": 40,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 150,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "sharpen_radius",
+      "xmp": "crs:SharpenRadius",
+      "name_zh": "锐化半径",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "锐化半径",
+        "sharpen radius"
+      ],
+      "default": 1.0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0.5,
+      "max": 3.0,
+      "step": 0.1,
+      "format": "signed_decimal_1"
+    },
+    {
+      "key": "sharpen_detail",
+      "xmp": "crs:SharpenDetail",
+      "name_zh": "锐化细节",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "锐化细节",
+        "sharpen detail"
+      ],
+      "default": 25,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "sharpen_edge_masking",
+      "xmp": "crs:SharpenEdgeMasking",
+      "name_zh": "蒙版",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "锐化蒙版",
+        "蒙版",
+        "sharpen edge masking"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "luminance_noise",
+      "xmp": "crs:LuminanceSmoothing",
+      "name_zh": "明亮度降噪",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "明亮度降噪",
+        "亮度降噪",
+        "luminance noise"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "luminance_noise_detail",
+      "xmp": "crs:LuminanceNoiseReductionDetail",
+      "name_zh": "明亮度细节",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "明亮度细节",
+        "亮度细节"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "luminance_noise_contrast",
+      "xmp": "crs:LuminanceNoiseReductionContrast",
+      "name_zh": "明亮度对比度",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "明亮度对比度",
+        "亮度对比度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_noise",
+      "xmp": "crs:ColorNoiseReduction",
+      "name_zh": "颜色降噪",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "颜色降噪",
+        "色彩降噪",
+        "color noise"
+      ],
+      "default": 25,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_noise_detail",
+      "xmp": "crs:ColorNoiseReductionDetail",
+      "name_zh": "颜色细节",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "颜色细节",
+        "色彩细节"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_noise_smoothness",
+      "xmp": "crs:ColorNoiseReductionSmoothness",
+      "name_zh": "颜色平滑度",
+      "group": "detail",
+      "type": "number",
+      "aliases": [
+        "颜色平滑度",
+        "色彩平滑度"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "hue_red",
+      "xmp": "crs:HueAdjustmentRed",
+      "name_zh": "红色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "红色色相",
+        "hue red"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_red",
+      "xmp": "crs:SaturationAdjustmentRed",
+      "name_zh": "红色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "红色饱和度",
+        "saturation red"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_red",
+      "xmp": "crs:LuminanceAdjustmentRed",
+      "name_zh": "红色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "红色明亮度",
+        "红色亮度",
+        "luminance red"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_orange",
+      "xmp": "crs:HueAdjustmentOrange",
+      "name_zh": "橙色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "橙色色相",
+        "hue orange"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_orange",
+      "xmp": "crs:SaturationAdjustmentOrange",
+      "name_zh": "橙色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "橙色饱和度",
+        "saturation orange"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_orange",
+      "xmp": "crs:LuminanceAdjustmentOrange",
+      "name_zh": "橙色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "橙色明亮度",
+        "橙色亮度",
+        "luminance orange"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_yellow",
+      "xmp": "crs:HueAdjustmentYellow",
+      "name_zh": "黄色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黄色色相",
+        "hue yellow"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_yellow",
+      "xmp": "crs:SaturationAdjustmentYellow",
+      "name_zh": "黄色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黄色饱和度",
+        "saturation yellow"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_yellow",
+      "xmp": "crs:LuminanceAdjustmentYellow",
+      "name_zh": "黄色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黄色明亮度",
+        "黄色亮度",
+        "luminance yellow"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_green",
+      "xmp": "crs:HueAdjustmentGreen",
+      "name_zh": "绿色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "绿色色相",
+        "hue green"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_green",
+      "xmp": "crs:SaturationAdjustmentGreen",
+      "name_zh": "绿色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "绿色饱和度",
+        "saturation green"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_green",
+      "xmp": "crs:LuminanceAdjustmentGreen",
+      "name_zh": "绿色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "绿色明亮度",
+        "绿色亮度",
+        "luminance green"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_aqua",
+      "xmp": "crs:HueAdjustmentAqua",
+      "name_zh": "浅绿色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "浅绿色色相",
+        "hue aqua"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_aqua",
+      "xmp": "crs:SaturationAdjustmentAqua",
+      "name_zh": "浅绿色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "浅绿色饱和度",
+        "saturation aqua"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_aqua",
+      "xmp": "crs:LuminanceAdjustmentAqua",
+      "name_zh": "浅绿色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "浅绿色明亮度",
+        "浅绿色亮度",
+        "luminance aqua"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_blue",
+      "xmp": "crs:HueAdjustmentBlue",
+      "name_zh": "蓝色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "蓝色色相",
+        "hue blue"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_blue",
+      "xmp": "crs:SaturationAdjustmentBlue",
+      "name_zh": "蓝色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "蓝色饱和度",
+        "saturation blue"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_blue",
+      "xmp": "crs:LuminanceAdjustmentBlue",
+      "name_zh": "蓝色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "蓝色明亮度",
+        "蓝色亮度",
+        "luminance blue"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_purple",
+      "xmp": "crs:HueAdjustmentPurple",
+      "name_zh": "紫色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "紫色色相",
+        "hue purple"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_purple",
+      "xmp": "crs:SaturationAdjustmentPurple",
+      "name_zh": "紫色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "紫色饱和度",
+        "saturation purple"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_purple",
+      "xmp": "crs:LuminanceAdjustmentPurple",
+      "name_zh": "紫色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "紫色明亮度",
+        "紫色亮度",
+        "luminance purple"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "hue_magenta",
+      "xmp": "crs:HueAdjustmentMagenta",
+      "name_zh": "洋红色色相",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "洋红色色相",
+        "hue magenta"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "saturation_magenta",
+      "xmp": "crs:SaturationAdjustmentMagenta",
+      "name_zh": "洋红色饱和度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "洋红色饱和度",
+        "saturation magenta"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "luminance_magenta",
+      "xmp": "crs:LuminanceAdjustmentMagenta",
+      "name_zh": "洋红色明亮度",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "洋红色明亮度",
+        "洋红色亮度",
+        "luminance magenta"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "convert_to_grayscale",
+      "xmp": "crs:ConvertToGrayscale",
+      "name_zh": "转换为黑白",
+      "group": "color_mixer",
+      "type": "boolean",
+      "aliases": [
+        "黑白",
+        "转换为黑白",
+        "灰度",
+        "black and white",
+        "grayscale"
+      ],
+      "default": false,
+      "high_frequency": true,
+      "relative_supported": true,
+      "format": "bool_text"
+    },
+    {
+      "key": "gray_red",
+      "xmp": "crs:GrayMixerRed",
+      "name_zh": "黑白混合 红色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合红色",
+        "黑白红色",
+        "gray mixer red"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_orange",
+      "xmp": "crs:GrayMixerOrange",
+      "name_zh": "黑白混合 橙色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合橙色",
+        "黑白橙色",
+        "gray mixer orange"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_yellow",
+      "xmp": "crs:GrayMixerYellow",
+      "name_zh": "黑白混合 黄色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合黄色",
+        "黑白黄色",
+        "gray mixer yellow"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_green",
+      "xmp": "crs:GrayMixerGreen",
+      "name_zh": "黑白混合 绿色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合绿色",
+        "黑白绿色",
+        "gray mixer green"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_aqua",
+      "xmp": "crs:GrayMixerAqua",
+      "name_zh": "黑白混合 浅绿色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合浅绿色",
+        "黑白浅绿色",
+        "gray mixer aqua"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_blue",
+      "xmp": "crs:GrayMixerBlue",
+      "name_zh": "黑白混合 蓝色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合蓝色",
+        "黑白蓝色",
+        "gray mixer blue"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_purple",
+      "xmp": "crs:GrayMixerPurple",
+      "name_zh": "黑白混合 紫色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合紫色",
+        "黑白紫色",
+        "gray mixer purple"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "gray_magenta",
+      "xmp": "crs:GrayMixerMagenta",
+      "name_zh": "黑白混合 洋红色",
+      "group": "color_mixer",
+      "type": "number",
+      "aliases": [
+        "黑白混合洋红色",
+        "黑白洋红色",
+        "gray mixer magenta"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "color_grade_shadow_hue",
+      "xmp": "crs:ColorGradeShadowHue",
+      "name_zh": "阴影色相",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级阴影色相",
+        "阴影色相（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_shadow_sat",
+      "xmp": "crs:ColorGradeShadowSat",
+      "name_zh": "阴影饱和度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级阴影饱和度",
+        "阴影饱和度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_shadow_lum",
+      "xmp": "crs:ColorGradeShadowLum",
+      "name_zh": "阴影明亮度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级阴影明亮度",
+        "阴影亮度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "color_grade_midtone_hue",
+      "xmp": "crs:ColorGradeMidtoneHue",
+      "name_zh": "中间调色相",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级中间调色相",
+        "中间调色相（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_midtone_sat",
+      "xmp": "crs:ColorGradeMidtoneSat",
+      "name_zh": "中间调饱和度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级中间调饱和度",
+        "中间调饱和度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_midtone_lum",
+      "xmp": "crs:ColorGradeMidtoneLum",
+      "name_zh": "中间调明亮度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级中间调明亮度",
+        "中间调亮度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "color_grade_highlight_hue",
+      "xmp": "crs:ColorGradeHighlightHue",
+      "name_zh": "高光色相",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级高光色相",
+        "高光色相（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_highlight_sat",
+      "xmp": "crs:ColorGradeHighlightSat",
+      "name_zh": "高光饱和度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级高光饱和度",
+        "高光饱和度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_highlight_lum",
+      "xmp": "crs:ColorGradeHighlightLum",
+      "name_zh": "高光明亮度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级高光明亮度",
+        "高光亮度（颜色分级）"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "color_grade_global_hue",
+      "xmp": "crs:ColorGradeGlobalHue",
+      "name_zh": "全局色相",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级全局色相",
+        "全局色相"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_global_sat",
+      "xmp": "crs:ColorGradeGlobalSat",
+      "name_zh": "全局饱和度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级全局饱和度",
+        "全局饱和度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "color_grade_global_lum",
+      "xmp": "crs:ColorGradeGlobalLum",
+      "name_zh": "全局明亮度",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级全局明亮度",
+        "全局明亮度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "color_grade_blending",
+      "xmp": "crs:ColorGradeBlending",
+      "name_zh": "颜色分级混合",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "颜色分级混合",
+        "混合"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "split_toning_balance",
+      "xmp": "crs:SplitToningBalance",
+      "name_zh": "分离色调平衡",
+      "group": "color_grading",
+      "type": "number",
+      "aliases": [
+        "分离色调平衡"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "post_crop_vignette_amount",
+      "xmp": "crs:PostCropVignetteAmount",
+      "name_zh": "裁剪后晕影",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "裁剪后晕影",
+        "晕影",
+        "暗角",
+        "vignette",
+        "裁剪后暗角",
+        "暗角数量"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "post_crop_vignette_midpoint",
+      "xmp": "crs:PostCropVignetteMidpoint",
+      "name_zh": "晕影中点",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "晕影中点",
+        "暗角中点"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "post_crop_vignette_feather",
+      "xmp": "crs:PostCropVignetteFeather",
+      "name_zh": "晕影羽化",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "晕影羽化",
+        "暗角羽化"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "post_crop_vignette_roundness",
+      "xmp": "crs:PostCropVignetteRoundness",
+      "name_zh": "晕影圆度",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "晕影圆度",
+        "暗角圆度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "post_crop_vignette_highlight_contrast",
+      "xmp": "crs:PostCropVignetteHighlightContrast",
+      "name_zh": "晕影高光对比度",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "晕影高光对比度"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "grain_amount",
+      "xmp": "crs:GrainAmount",
+      "name_zh": "颗粒数量",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "颗粒数量",
+        "颗粒",
+        "grain amount",
+        "grain"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "grain_size",
+      "xmp": "crs:GrainSize",
+      "name_zh": "颗粒大小",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "颗粒大小",
+        "grain size"
+      ],
+      "default": 25,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "grain_frequency",
+      "xmp": "crs:GrainFrequency",
+      "name_zh": "颗粒频率",
+      "group": "effects",
+      "type": "number",
+      "aliases": [
+        "颗粒频率",
+        "grain frequency",
+        "粗糙度",
+        "颗粒粗糙度"
+      ],
+      "default": 50,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "lens_profile_enable",
+      "xmp": "crs:LensProfileEnable",
+      "name_zh": "配置文件校正",
+      "group": "optics",
+      "type": "boolean",
+      "aliases": [
+        "配置文件校正",
+        "使用配置文件矫正",
+        "镜头配置文件",
+        "lens profile",
+        "镜头校正配置文件",
+        "启用配置文件校正"
+      ],
+      "default": true,
+      "high_frequency": true,
+      "relative_supported": true,
+      "format": "bool_01"
+    },
+    {
+      "key": "lens_profile_setup",
+      "xmp": "crs:LensProfileSetup",
+      "name_zh": "配置文件设置",
+      "group": "optics",
+      "type": "string",
+      "aliases": [
+        "配置文件设置",
+        "lens profile setup"
+      ],
+      "default": "LensDefaults",
+      "high_frequency": false,
+      "relative_supported": false
+    },
+    {
+      "key": "auto_lateral_ca",
+      "xmp": "crs:AutoLateralCA",
+      "name_zh": "删除色差",
+      "group": "optics",
+      "type": "boolean",
+      "aliases": [
+        "删除色差",
+        "色差校正",
+        "chromatic aberration"
+      ],
+      "default": true,
+      "high_frequency": true,
+      "relative_supported": true,
+      "format": "bool_01"
+    },
+    {
+      "key": "lens_manual_distortion",
+      "xmp": "crs:LensManualDistortionAmount",
+      "name_zh": "手动畸变",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "手动畸变",
+        "畸变",
+        "distortion"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "lens_manual_vignette",
+      "xmp": "crs:LensManualVignetteAmount",
+      "name_zh": "手动晕影",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "手动晕影",
+        "镜头晕影"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "defringe_purple_amount",
+      "xmp": "crs:DefringePurpleAmount",
+      "name_zh": "紫色去边",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "紫色去边",
+        "purple defringe"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "defringe_purple_hue_low",
+      "xmp": "crs:DefringePurpleHueLo",
+      "name_zh": "紫色去边色相下限",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "紫色去边色相下限"
+      ],
+      "default": 30,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "defringe_purple_hue_high",
+      "xmp": "crs:DefringePurpleHueHi",
+      "name_zh": "紫色去边色相上限",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "紫色去边色相上限"
+      ],
+      "default": 70,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "defringe_green_amount",
+      "xmp": "crs:DefringeGreenAmount",
+      "name_zh": "绿色去边",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "绿色去边",
+        "green defringe"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "defringe_green_hue_low",
+      "xmp": "crs:DefringeGreenHueLo",
+      "name_zh": "绿色去边色相下限",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "绿色去边色相下限"
+      ],
+      "default": 40,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "defringe_green_hue_high",
+      "xmp": "crs:DefringeGreenHueHi",
+      "name_zh": "绿色去边色相上限",
+      "group": "optics",
+      "type": "number",
+      "aliases": [
+        "绿色去边色相上限"
+      ],
+      "default": 60,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 360,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "perspective_upright",
+      "xmp": "crs:PerspectiveUpright",
+      "name_zh": "几何校正",
+      "group": "geometry",
+      "type": "enum",
+      "aliases": [
+        "几何校正",
+        "自动几何校正",
+        "upright",
+        "Upright 变换"
+      ],
+      "default": "Off",
+      "high_frequency": true,
+      "relative_supported": true,
+      "values": {
+        "Off": [
+          "关闭",
+          "关",
+          "off",
+          "0"
+        ],
+        "Auto": [
+          "自动",
+          "auto",
+          "1"
+        ],
+        "Full": [
+          "完整",
+          "full",
+          "2"
+        ],
+        "Level": [
+          "水平",
+          "level",
+          "3"
+        ],
+        "Vertical": [
+          "垂直",
+          "vertical",
+          "4"
+        ],
+        "Guided": [
+          "引导",
+          "guided",
+          "5"
+        ]
+      }
+    },
+    {
+      "key": "perspective_vertical",
+      "xmp": "crs:PerspectiveVertical",
+      "name_zh": "垂直透视",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "垂直透视",
+        "perspective vertical"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "perspective_horizontal",
+      "xmp": "crs:PerspectiveHorizontal",
+      "name_zh": "水平透视",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "水平透视",
+        "perspective horizontal"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "perspective_rotate",
+      "xmp": "crs:PerspectiveRotate",
+      "name_zh": "透视旋转",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "透视旋转",
+        "perspective rotate"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -45,
+      "max": 45,
+      "step": 0.1,
+      "unit": "°",
+      "format": "signed_decimal_1"
+    },
+    {
+      "key": "perspective_scale",
+      "xmp": "crs:PerspectiveScale",
+      "name_zh": "透视缩放",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "透视缩放",
+        "perspective scale"
+      ],
+      "default": 100,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": 50,
+      "max": 150,
+      "step": 1,
+      "format": "int"
+    },
+    {
+      "key": "perspective_aspect",
+      "xmp": "crs:PerspectiveAspect",
+      "name_zh": "透视宽高比",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "透视宽高比",
+        "perspective aspect"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "perspective_x",
+      "xmp": "crs:PerspectiveX",
+      "name_zh": "透视X",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "透视x",
+        "perspective x"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "perspective_y",
+      "xmp": "crs:PerspectiveY",
+      "name_zh": "透视Y",
+      "group": "geometry",
+      "type": "number",
+      "aliases": [
+        "透视y",
+        "perspective y"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "camera_profile",
+      "xmp": "crs:CameraProfile",
+      "name_zh": "相机配置文件",
+      "group": "profile",
+      "type": "string",
+      "aliases": [
+        "相机配置文件",
+        "配置文件",
+        "camera profile"
+      ],
+      "default": "Adobe Standard",
+      "high_frequency": true,
+      "relative_supported": false,
+      "notes": "双端统一默认 Adobe Standard；Adobe Color 等新配置文件需确认两端版本支持（Lightroom Classic 16.0.1 实测会把 Adobe Color 归一为 Adobe Standard）。"
+    },
+    {
+      "key": "shadow_tint",
+      "xmp": "crs:ShadowTint",
+      "name_zh": "阴影色调",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "阴影色调",
+        "shadow tint"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "red_hue",
+      "xmp": "crs:RedHue",
+      "name_zh": "红原色色相",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "红原色色相"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "red_saturation",
+      "xmp": "crs:RedSaturation",
+      "name_zh": "红原色饱和度",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "红原色饱和度"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "green_hue",
+      "xmp": "crs:GreenHue",
+      "name_zh": "绿原色色相",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "绿原色色相"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "green_saturation",
+      "xmp": "crs:GreenSaturation",
+      "name_zh": "绿原色饱和度",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "绿原色饱和度"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "blue_hue",
+      "xmp": "crs:BlueHue",
+      "name_zh": "蓝原色色相",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "蓝原色色相"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "blue_saturation",
+      "xmp": "crs:BlueSaturation",
+      "name_zh": "蓝原色饱和度",
+      "group": "calibration",
+      "type": "number",
+      "aliases": [
+        "蓝原色饱和度"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": -100,
+      "max": 100,
+      "step": 1,
+      "format": "signed_int"
+    },
+    {
+      "key": "crop_angle",
+      "xmp": "crs:CropAngle",
+      "name_zh": "裁剪角度",
+      "group": "crop",
+      "type": "number",
+      "aliases": [
+        "裁剪角度",
+        "拉直",
+        "crop angle"
+      ],
+      "default": 0,
+      "high_frequency": true,
+      "relative_supported": true,
+      "min": -45,
+      "max": 45,
+      "step": 0.1,
+      "format": "signed_decimal_1"
+    },
+    {
+      "key": "crop_top",
+      "xmp": "crs:CropTop",
+      "name_zh": "裁剪上边界",
+      "group": "crop",
+      "type": "number",
+      "aliases": [
+        "裁剪上边界"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.001,
+      "format": "decimal_3"
+    },
+    {
+      "key": "crop_left",
+      "xmp": "crs:CropLeft",
+      "name_zh": "裁剪左边界",
+      "group": "crop",
+      "type": "number",
+      "aliases": [
+        "裁剪左边界"
+      ],
+      "default": 0,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.001,
+      "format": "decimal_3"
+    },
+    {
+      "key": "crop_bottom",
+      "xmp": "crs:CropBottom",
+      "name_zh": "裁剪下边界",
+      "group": "crop",
+      "type": "number",
+      "aliases": [
+        "裁剪下边界"
+      ],
+      "default": 1,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.001,
+      "format": "decimal_3"
+    },
+    {
+      "key": "crop_right",
+      "xmp": "crs:CropRight",
+      "name_zh": "裁剪右边界",
+      "group": "crop",
+      "type": "number",
+      "aliases": [
+        "裁剪右边界"
+      ],
+      "default": 1,
+      "high_frequency": false,
+      "relative_supported": true,
+      "min": 0,
+      "max": 1,
+      "step": 0.001,
+      "format": "decimal_3"
+    },
+    {
+      "key": "has_crop",
+      "xmp": "crs:HasCrop",
+      "name_zh": "启用裁剪",
+      "group": "crop",
+      "type": "boolean",
+      "aliases": [
+        "启用裁剪",
+        "裁剪"
+      ],
+      "default": false,
+      "high_frequency": false,
+      "relative_supported": true,
+      "format": "bool_text"
+    }
+  ]
+}

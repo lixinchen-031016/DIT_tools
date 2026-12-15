@@ -1,0 +1,4 @@
+interface:
+  display_name: "Camera Raw × Lightroom Classic 中文文本批量调整"
+  short_description: "把中文/英文文本调整需求转换为 Camera Raw 与 Lightroom Classic 共用的 XMP 参数"
+  default_prompt: "使用 $ps-skill 把用户描述的照片调整需求转换为受支持的 Camera Raw / Lightroom Classic 共用参数（可用 --target 指定 auto、camera-raw 或 lightroom-classic），先预览，再只写入指定字段，不导出图片。"

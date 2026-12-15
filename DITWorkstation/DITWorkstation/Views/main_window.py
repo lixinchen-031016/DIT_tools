@@ -69,6 +69,7 @@ _NAV_ICON_BY_KEY = {
     "import": QStyle.StandardPixmap.SP_DirOpenIcon,
     "backup": QStyle.StandardPixmap.SP_DriveHDIcon,
     "raw": QStyle.StandardPixmap.SP_FileIcon,
+    "photo_adjust": QStyle.StandardPixmap.SP_FileDialogDetailedView,
     "rename": QStyle.StandardPixmap.SP_DialogResetButton,
     "library": QStyle.StandardPixmap.SP_FileDialogContentsView,
 }
@@ -101,6 +102,12 @@ def _new_raw_view():
     return RawExtractionView()
 
 
+def _new_photo_adjust_view():
+    from DITWorkstation.Views.photo_adjust_view import PhotoAdjustView
+
+    return PhotoAdjustView()
+
+
 def _new_rename_view():
     from DITWorkstation.Views.rename_view import RenameView
 
@@ -118,6 +125,7 @@ _VIEW_FACTORIES = {
     "import": _new_import_view,
     "backup": _new_backup_view,
     "raw": _new_raw_view,
+    "photo_adjust": _new_photo_adjust_view,
     "rename": _new_rename_view,
     "library": _new_library_view,
 }
@@ -126,6 +134,7 @@ _VIEW_ATTR_BY_KEY = {
     "import": "import_view",
     "backup": "backup_view",
     "raw": "raw_view",
+    "photo_adjust": "photo_adjust_view",
     "rename": "rename_view",
     "library": "library_view",
 }
@@ -774,6 +783,7 @@ class MainWindow(QMainWindow):
             "backup": ("task_vm", "_post_backup_vm"),
             "import": ("task_vm",),
             "raw": ("task_vm", "_auto_import_vm", "_match_scan_vm"),
+            "photo_adjust": ("task_vm", "_auto_vm"),
             "rename": ("task_vm", "_preview_vm"),
             "dashboard": ("task_vm",),
             "library": ("_page_vm", "_export_vm"),
@@ -901,6 +911,7 @@ class MainWindow(QMainWindow):
             ("backup", "数据备份"),
             ("import", "媒体导入"),
             ("raw", "RAW提取"),
+            ("photo_adjust", "照片微调与 JPG 导出"),
             ("rename", "文件重命名"),
             ("library", "批量EXIF读取"),
         ):

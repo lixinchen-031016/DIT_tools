@@ -227,6 +227,10 @@ class AppConfig:
         ]
     )
 
+    # RAW 转 JPG / 照片微调：外部 ps-skill 目录覆盖项。留空时使用程序内置插件，
+    # 也可通过 PS_SKILL_DIR 或 settings.json 的 app_config.ps_skill_dir 覆盖。
+    ps_skill_dir: str = ""
+
     # 支持的图片格式
     image_extensions: list[str] = field(
         default_factory=lambda: [

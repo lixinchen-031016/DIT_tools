@@ -11,6 +11,7 @@ NAV_ITEMS = [
     ("import", "媒体导入", "导入图片视频到项目"),
     ("backup", "数据备份", "安全拷贝与多重备份"),
     ("raw", "RAW提取", "JPG筛选后提取RAW"),
+    ("photo_adjust", "照片微调", "RAW 转 JPG 与 Camera Raw 参数调整"),
     ("rename", "文件重命名", "批量重命名与元数据"),
     ("library", "素材库", "检索、预览、场记与整理素材"),
 ]
@@ -21,7 +22,7 @@ NAV_ITEMS = [
 # 的索引语义完全不变——索引仍是「激活导航列表中的位置」。
 NAV_GROUPS: dict[str, list[str]] = {
     "工作台": ["dashboard"],
-    "工作流": ["import", "backup", "raw", "rename", "library"],
+    "工作流": ["import", "backup", "raw", "photo_adjust", "rename", "library"],
 }
 
 

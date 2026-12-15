@@ -557,17 +557,18 @@ def test_main_window_task_poll_ignores_deleted_worker_wrapper():
 
 
 def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
-    """团队模式：导航 6 项且与视图栈一一对应（场记/报告为素材库内动作）"""
+    """团队模式：导航与视图栈一一对应（场记/报告为素材库内动作）"""
     window = _build_main_window(tmp_dir, monkeypatch, "team")
     try:
-        # 导航行数 = 6 个导航项 + 2 个分组标题行（工作台/工作流）
-        assert window.nav_list.count() == 6 + 2
-        assert window.stack.count() == 6
+        # 导航行数 = 7 个导航项 + 2 个分组标题行（工作台/工作流）
+        assert window.nav_list.count() == 7 + 2
+        assert window.stack.count() == 7
         assert [k for k, _, _ in window.active_nav_items] == [
             "dashboard",
             "import",
             "backup",
             "raw",
+            "photo_adjust",
             "rename",
             "library",
         ]
@@ -575,7 +576,7 @@ def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
         keys = [s.key().toString() for s in window.findChildren(QShortcut)]
         assert "Ctrl+L" in keys
         assert "Ctrl+6" in keys
-        assert "Ctrl+7" not in keys
+        assert "Ctrl+7" in keys
         assert "Ctrl+8" not in keys
         # 场记/报告均不再实例化为一级视图
         assert "log" not in window.view_by_key
@@ -587,25 +588,26 @@ def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
 
 
 def test_main_window_personal_mode_builds_trimmed_nav(tmp_dir, monkeypatch):
-    """个人模式：导航 6 项（无日志），视图栈与导航数量一致"""
+    """个人模式：导航 7 项（无日志），视图栈与导航数量一致"""
     window = _build_main_window(tmp_dir, monkeypatch, "personal")
     try:
-        # 导航行数 = 6 个导航项 + 2 个分组标题行（工作台/工作流）
-        assert window.nav_list.count() == 6 + 2
-        assert window.stack.count() == 6
+        # 导航行数 = 7 个导航项 + 2 个分组标题行（工作台/工作流）
+        assert window.nav_list.count() == 7 + 2
+        assert window.stack.count() == 7
         assert [k for k, _, _ in window.active_nav_items] == [
             "dashboard",
             "import",
             "backup",
             "raw",
+            "photo_adjust",
             "rename",
             "library",
         ]
         keys = [s.key().toString() for s in window.findChildren(QShortcut)]
-        # 个人模式不注册 Ctrl+L，Ctrl+数字不越界（最多 Ctrl+6）
+        # 个人模式不注册 Ctrl+L，Ctrl+数字不越界（最多 Ctrl+7）
         assert "Ctrl+L" not in keys
         assert "Ctrl+6" in keys
-        assert "Ctrl+7" not in keys
+        assert "Ctrl+7" in keys
         assert "Ctrl+8" not in keys
         assert "Ctrl+9" not in keys
         # 个人模式下隐藏视图不被实例化，view_by_key 中无对应条目
