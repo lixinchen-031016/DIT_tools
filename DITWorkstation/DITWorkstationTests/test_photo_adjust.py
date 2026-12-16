@@ -118,7 +118,12 @@ def test_convert_many_uses_shared_settings_and_reports_partial_results(
     assert [item[1] for item in progress] == [0, 1 / 3, 1 / 3, 2 / 3, 2 / 3, 1]
 
 
-def test_dng_uses_photoshop_when_available(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("system", "backend"),
+    [("Darwin", "photoshop"), ("Windows", "photoshop"), ("Linux", "rawpy")],
+)
+def test_dng_backend_by_platform(tmp_path, monkeypatch, system, backend):
+    monkeypatch.setattr(ps_skill_bridge.platform, "system", lambda: system)
     raw_file = tmp_path / "sample.dng"
     raw_file.write_bytes(b"fixture")
     output_dir = tmp_path / "jpg"
@@ -140,8 +145,12 @@ def test_dng_uses_photoshop_when_available(tmp_path, monkeypatch):
         raw_file, output_dir, adjustments={"exposure": 0.5}
     )
 
-    assert result["backend"] == "photoshop"
-    assert result["applied_adjustments"] == {"exposure": 0.25}
+    assert result["backend"] == backend
+    if backend == "photoshop":
+        assert result["applied_adjustments"] == {"exposure": 0.25}
+    else:
+        assert "ps-skill 或 Photoshop 不可用" in result["fallback_reason"]
+        assert (output_dir / "sample.jpg").is_file()
 
 
 def test_publish_jpeg_keeps_no_overwrite_atomic(tmp_path):
