@@ -1,5 +1,6 @@
 """RAW 照片微调与 JPG 导出页面。"""
 
+import platform
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
@@ -46,7 +47,8 @@ class PhotoAdjustView(RefreshOnShowView):
         self.task_vm.finished.connect(self._on_finished)
         self.task_vm.error.connect(self._on_error)
         self.task_vm.progress.connect(self._on_progress)
-        self._manual_keys = set()
+        self._settings: dict[Path, dict[str, float]] = {}
+        self._current: Path | None = None
         self.raw_files: list[Path] = []
         self._setup_ui()
 
@@ -58,7 +60,9 @@ class PhotoAdjustView(RefreshOnShowView):
         title = QLabel("照片微调与 RAW 转 JPG")
         title.setStyleSheet(TITLE_QSS)
         layout.addWidget(title)
-        subtitle = QLabel("选择多张 RAW 照片，统一设置参数后批量导出 JPG。")
+        subtitle = QLabel(
+            "选择多张 RAW 照片，导出时逐张自动调色。手动修改仅覆盖当前照片对应的参数。"
+        )
         subtitle.setStyleSheet(SUBTITLE_QSS)
         layout.addWidget(subtitle)
 
@@ -75,8 +79,11 @@ class PhotoAdjustView(RefreshOnShowView):
         source_row.addWidget(source_button)
         source_form.addRow("照片:", source_row)
         self.file_list = QListWidget()
-        self.file_list.setMaximumHeight(110)
+        self.file_list.currentRowChanged.connect(self._switch_photo)
         source_form.addRow("已选文件:", self.file_list)
+        remove = QPushButton("移除当前照片")
+        remove.clicked.connect(self._remove_current)
+        source_row.addWidget(remove)
 
         output_row = QHBoxLayout()
         self.output_edit = QLineEdit()
@@ -87,7 +94,10 @@ class PhotoAdjustView(RefreshOnShowView):
         output_row.addWidget(self.output_edit, 1)
         output_row.addWidget(output_button)
         source_form.addRow("输出目录:", output_row)
-        layout.addWidget(source_group)
+        columns = QHBoxLayout()
+        layout.addLayout(columns, 1)
+        columns.addWidget(source_group, 1)
+        source_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
 
         adjust_group = QGroupBox("Camera Raw 微调")
         self.adjust_group = adjust_group
@@ -111,7 +121,7 @@ class PhotoAdjustView(RefreshOnShowView):
             control.setValue(0)
             self.adjustment_controls[key] = control
             control.valueChanged.connect(
-                lambda _value, key=key: self._manual_keys.add(key)
+                lambda value, key=key: self._save_value(key, value)
             )
             adjust_form.addRow(f"{label}:", control)
 
@@ -128,6 +138,9 @@ class PhotoAdjustView(RefreshOnShowView):
         self.tint_spin.setEnabled(False)
         self.custom_wb_check.toggled.connect(self.temperature_spin.setEnabled)
         self.custom_wb_check.toggled.connect(self.tint_spin.setEnabled)
+        self.custom_wb_check.toggled.connect(self._save_wb)
+        self.temperature_spin.valueChanged.connect(self._save_wb)
+        self.tint_spin.valueChanged.connect(self._save_wb)
         adjust_form.addRow("色温 (K):", self.temperature_spin)
         adjust_form.addRow("色调:", self.tint_spin)
         self.auto_tone_check = QCheckBox(
@@ -136,10 +149,14 @@ class PhotoAdjustView(RefreshOnShowView):
         self.auto_tone_check.setChecked(True)
         self.auto_tone_check.setEnabled(False)
         self.auto_tone_check.setToolTip(
-            "每张照片都会独立计算自动数值并导出。下方手动调整作为统一微调值叠加到各自的自动结果上。"
+            "每张照片都会独立计算自动数值并导出。未修改的参数保留该照片的自动结果。"
         )
         adjust_form.addRow(self.auto_tone_check)
-        layout.addWidget(adjust_group)
+        reset = QPushButton("恢复当前照片的自动设置")
+        reset.clicked.connect(self._reset_current)
+        adjust_form.addRow(reset)
+        columns.addWidget(adjust_group, 1)
+        adjust_group.setEnabled(False)
 
         export_group = QGroupBox("JPG 导出")
         self.export_group = export_group
@@ -165,7 +182,6 @@ class PhotoAdjustView(RefreshOnShowView):
         self.permission_button.setVisible(False)
         self.permission_button.clicked.connect(self._open_automation_settings)
         layout.addWidget(self.permission_button)
-        layout.addStretch(1)
 
     def _select_raw(self):
         extensions = " ".join(
@@ -175,7 +191,6 @@ class PhotoAdjustView(RefreshOnShowView):
             self, "选择 RAW 照片", "", f"RAW 照片 ({extensions})"
         )
         if paths:
-            had_files = bool(self.raw_files)
             existing = {str(path).casefold() for path in self.raw_files}
             for value in paths:
                 key = str(value).casefold()
@@ -184,21 +199,58 @@ class PhotoAdjustView(RefreshOnShowView):
                     existing.add(key)
             self._refresh_file_list()
             path = paths[0]
-            if not had_files:
-                self._manual_keys.clear()
-                self.auto_tone_check.setChecked(True)
-                self.custom_wb_check.setChecked(False)
             if not self.output_edit.text():
                 self.output_edit.setText(str(Path(path).parent))
 
     def _refresh_file_list(self):
+        row = max(0, self.file_list.currentRow())
         self.file_list.clear()
         for path in self.raw_files:
-            self.file_list.addItem(str(path))
+            self.file_list.addItem(path.name)
+            self.file_list.item(self.file_list.count() - 1).setToolTip(str(path))
+        self.file_list.setCurrentRow(min(row, len(self.raw_files) - 1))
         self.source_edit.setText(f"已选择 {len(self.raw_files)} 张 RAW 照片")
 
-    def _selected_files(self):
-        return [path for path in self.raw_files if path.is_file()]
+    def _switch_photo(self, row):
+        self._current = None
+        self.adjust_group.setEnabled(row >= 0)
+        if row < 0:
+            return
+        path = self.raw_files[row]
+        settings = self._settings.get(path, {})
+        for key, control in self.adjustment_controls.items():
+            control.setValue(settings.get(key, 0))
+        self.custom_wb_check.setChecked("temperature" in settings)
+        self.temperature_spin.setValue(int(settings.get("temperature", 5500)))
+        self.tint_spin.setValue(int(settings.get("tint", 0)))
+        self._current = path
+
+    def _save_value(self, key, value):
+        if self._current:
+            self._settings.setdefault(self._current, {})[key] = value
+
+    def _save_wb(self):
+        if not self._current:
+            return
+        settings = self._settings.setdefault(self._current, {})
+        if self.custom_wb_check.isChecked():
+            settings.update(
+                temperature=self.temperature_spin.value(), tint=self.tint_spin.value()
+            )
+        else:
+            settings.pop("temperature", None)
+            settings.pop("tint", None)
+
+    def _reset_current(self):
+        if self._current:
+            self._settings.pop(self._current, None)
+            self._switch_photo(self.file_list.currentRow())
+
+    def _remove_current(self):
+        if self._current:
+            self.raw_files.remove(self._current)
+            self._settings.pop(self._current, None)
+            self._refresh_file_list()
 
     def _select_output(self):
         path = QFileDialog.getExistingDirectory(
@@ -213,11 +265,11 @@ class PhotoAdjustView(RefreshOnShowView):
         if self.task_vm.is_running():
             return
         output_dir = Path(self.output_edit.text())
-        raw_files = self._selected_files()
+        raw_files = self.raw_files
         if not raw_files:
             self._show_error("请至少选择一张有效的 RAW 照片。")
             return
-        if not output_dir.is_dir():
+        if not self.output_edit.text() or not output_dir.is_dir():
             self._show_error("请选择有效的 JPG 输出目录。")
             return
 
@@ -237,23 +289,14 @@ class PhotoAdjustView(RefreshOnShowView):
             answer = QMessageBox.question(
                 self,
                 "确认覆盖",
-                f"发现 {len(conflicts)} 个同名 JPG。是否覆盖这些文件并继续批量导出？\n"
+                f"发现 {len(conflicts)} 个同名 JPG。是否覆盖？选择“否”将跳过已有文件。\n"
                 + "\n".join(str(path) for path in conflicts[:5]),
-                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.No,
             )
-            if answer != QMessageBox.Yes:
+            if answer == QMessageBox.Cancel:
                 return
-            overwrite = True
-
-        adjustments = {
-            key: control.value()
-            for key, control in self.adjustment_controls.items()
-            if key in self._manual_keys
-        }
-        if self.custom_wb_check.isChecked():
-            adjustments["temperature"] = self.temperature_spin.value()
-            adjustments["tint"] = self.tint_spin.value()
+            overwrite = answer == QMessageBox.Yes
 
         self._set_busy(True)
         self.permission_button.hide()
@@ -266,7 +309,10 @@ class PhotoAdjustView(RefreshOnShowView):
             self.service.convert_many,
             [str(path) for path in raw_files],
             str(output_dir),
-            adjustments=adjustments,
+            per_photo={
+                str(path): dict(values) for path, values in self._settings.items()
+            },
+            confirmed_outputs={path.absolute() for path in conflicts},
             auto_tone=True,
             quality=self.quality_spin.value(),
             overwrite=overwrite,
@@ -286,8 +332,31 @@ class PhotoAdjustView(RefreshOnShowView):
             f"批量导出完成：成功 {result['succeeded']} 张，"
             f"跳过 {result['skipped']} 张，失败 {result['failed']} 张。"
         )
+        fallbacks = [
+            item.get("fallback_reason", "")
+            for item in result["results"]
+            if item.get("backend") == "rawpy"
+        ]
+        if fallbacks:
+            summary += f" 其中 {len(fallbacks)} 张使用 rawpy 自动亮度。首个原因为{fallbacks[0]}"
+            self.permission_button.setVisible(
+                platform.system() == "Darwin"
+                and any("自动化" in reason for reason in fallbacks)
+            )
+        for row, item in enumerate(result["results"]):
+            entry = self.file_list.item(row)
+            if entry:
+                entry.setToolTip(
+                    item["source"]
+                    + "\n"
+                    + (
+                        item.get("fallback_reason")
+                        or item.get("message")
+                        or "Photoshop Camera Raw"
+                    )
+                )
         self.status_panel.status_label.setText(summary)
-        has_notices = result["failed"] or result["skipped"]
+        has_notices = fallbacks or result["failed"] or result["skipped"]
         self.status_panel.status_label.setStyleSheet(
             f"color: {COLOR.WARNING if has_notices else COLOR.SUCCESS};"
         )
@@ -321,7 +390,9 @@ class PhotoAdjustView(RefreshOnShowView):
     def _on_error(self, message):
         self._set_busy(False)
         self.status_panel.status_label.setText("照片处理失败")
-        self.permission_button.setVisible("自动化" in message)
+        self.permission_button.setVisible(
+            platform.system() == "Darwin" and "自动化" in message
+        )
         self._show_error(f"照片处理失败：{message}")
 
     def _show_error(self, message):

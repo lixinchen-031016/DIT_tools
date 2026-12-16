@@ -1,15 +1,4 @@
-"""ps-skill 插件桥接：定位内置/外置技能资源与运行环境，并执行 psraw 命令。
-
-本模块只做「发现环境 + 调用外部脚本」的薄封装，不包含业务界面逻辑：
-- ``RawToJpgService`` 通过 ps-skill 的可选导出扩展调用 Adobe Camera Raw；
-- ``PhotoAdjustService`` 通过 ps-skill 核心流程写入/更新 XMP sidecar。
-
-设计要点：
-- 外部 ``PS_SKILL_DIR`` / 设置目录可以覆盖内置插件资源，便于升级或定制；
-- 核心脚本只依赖 Python 标准库，优先用当前解释器（开发态），冻结态退回系统
-  ``python3``/``python``，并要求版本 >= 3.10（ps-skill 的兼容性约定）；
-- 所有子进程调用都带超时，错误信息交给调用方转成中文可操作提示。
-"""
+"""通过内置 ps-skill 或外部 CLI 准备 XMP，调用 Photoshop 渲染并提供 rawpy 回退。"""
 
 from __future__ import annotations
 
@@ -106,7 +95,12 @@ def publish_jpeg(temporary: Path, destination: Path, overwrite: bool) -> None:
     try:
         os.link(temporary, destination)
     except OSError as error:
-        if error.errno not in {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}:
+        if error.errno not in {
+            errno.EPERM,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+        } and getattr(error, "winerror", None) not in {1, 50}:
             raise
         with destination.open("xb") as target:
             try:
@@ -158,16 +152,62 @@ def resolve_ps_skill_dir(
         candidates.append(Path(configured).expanduser())
     # PyInstaller 将插件数据放在 _MEIPASS/DITWorkstation/Plugins/ps_skill。
     # 开发态从包目录的同级 DITWorkstation/Plugins/ps_skill 读取。
-    plugin = get_plugin("adobe.ps_skill")
-    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
-    if plugin is not None:
-        candidates.append(bundle_root.joinpath(*plugin.resource_package.split(".")))
+    bundled = _bundled_skill()
+    if bundled:
+        candidates.append(bundled)
     candidates.append(Path.home() / "Pictures" / "ps-skill")
-
     for candidate in candidates:
         if is_valid_ps_skill_dir(candidate, require_export=require_export):
             return candidate.resolve()
     return None
+
+
+def _bundled_skill() -> Path | None:
+    plugin = get_plugin("adobe.ps_skill")
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    return (
+        bundle_root.joinpath(*plugin.resource_package.split(".")).resolve()
+        if plugin
+        else None
+    )
+
+
+def _skill_runtime(skill):
+    if not skill or skill == _bundled_skill():
+        return None
+    return resolve_ps_python()
+
+
+def _write_adjustments(skill, python, staged, adjustments, auto_tone):
+    values = {"auto_tone": str(auto_tone).lower(), **adjustments}
+    if python is None:
+        from DITWorkstation.Plugins.ps_skill.scripts import psraw
+
+        sidecar = staged.with_suffix(".xmp")
+        requests = [
+            (psraw.resolve_parameter(key), value, "absolute")
+            for key, value in values.items()
+        ]
+        adjusted, _ = psraw.apply_adjustment_requests(
+            sidecar.read_text(encoding="utf-8-sig"), requests, clamp=False
+        )
+        psraw.write_atomic(sidecar, adjusted)
+        return
+    command = [
+        python,
+        str(skill / "scripts/psraw.py"),
+        "adjust",
+        "--folder",
+        str(staged.parent),
+        "--target",
+        "camera-raw",
+    ]
+    for key, value in values.items():
+        command.extend(["--set", f"{key}={value}"])
+    for args in (command + ["--dry-run"], command):
+        proc = run_command(args, timeout=120)
+        if proc.returncode:
+            raise PsSkillError(summarize_process_error(proc))
 
 
 def find_photoshop(explicit: str | os.PathLike[str] | None = None) -> Path | None:
@@ -277,11 +317,18 @@ def run_command(
     *,
     timeout: float,
     runner=None,
+    script_path: Path | None = None,
 ) -> subprocess.CompletedProcess:
     """统一执行外部命令（UTF-8 文本输出、不抛 CalledProcessError）。"""
     run = runner or subprocess.run
     return run(
         cmd,
+        env={
+            **os.environ,
+            "PYTHONIOENCODING": "utf-8",
+            **({"DIT_ACR_SCRIPT": str(script_path)} if script_path else {}),
+        },
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -359,22 +406,23 @@ class RawToJpgService:
             raise PsSkillError(f"输出文件已存在：{output_path}")
 
         adjustments = adjustments or {}
-        skill = resolve_ps_skill_dir(require_export=platform.system() != "Darwin")
-        python = resolve_ps_python() if skill else None
-        photoshop = find_photoshop() if skill and python else None
+        skill = resolve_ps_skill_dir()
+        python = _skill_runtime(skill)
+        available = (
+            skill
+            and (python or skill == _bundled_skill())
+            and (
+                platform.system() == "Windows"
+                or (platform.system() == "Darwin" and find_photoshop())
+            )
+        )
         fallback_reason = ""
-        # 最新 ps-skill 将 DNG 排除在 sidecar 流程外，因为 Adobe 将其编辑
-        # 设置嵌入 DNG。不要让 psraw 的“跳过 DNG”被误判成手动参数已应用。
-        is_dng = raw_path.suffix.lower() == ".dng"
-        if is_dng:
-            fallback_reason = "ps-skill 不通过 XMP sidecar 调整 DNG，已按 skill 兼容约定切换 rawpy 导出"
-        if skill and python and photoshop and not is_dng:
+        if available:
             try:
                 applied = self._export_with_skill(
                     skill,
                     python,
                     raw_path,
-                    output_root,
                     output_path,
                     adjustments,
                     auto_tone,
@@ -390,7 +438,8 @@ class RawToJpgService:
                     "output": str(output_path),
                     "backend": "photoshop",
                     "auto_tone": auto_tone,
-                    "applied_adjustments": applied or adjustments,
+                    "automatic_per_photo": auto_tone,
+                    "applied_adjustments": applied,
                 }
             except Exception as exc:
                 fallback_reason = photoshop_error_message(exc)
@@ -400,9 +449,7 @@ class RawToJpgService:
                 )
 
         reason = (
-            "ps-skill 或 Photoshop 不可用"
-            if not (skill and python and photoshop)
-            else "Camera Raw 导出失败"
+            "ps-skill 或 Photoshop 不可用" if not available else "Camera Raw 导出失败"
         )
         reason = fallback_reason or reason
         logger.info(f"RAW 转 JPG 使用 rawpy 回退: source={raw_path} reason={reason}")
@@ -432,15 +479,23 @@ class RawToJpgService:
         auto_tone: bool = True,
         quality: int = 90,
         overwrite: bool = False,
+        per_photo: dict[str, dict[str, int | float]] | None = None,
+        confirmed_outputs: set[Path] | None = None,
         progress_callback=None,
         cancel_check=None,
     ) -> dict:
-        """逐张导出多张 RAW，共享手动参数并对每张照片独立运行自动调整。"""
+        """逐张导出多张 RAW，各照片的手动值优先于兼容接口的公共值。"""
         files = [Path(path).expanduser().resolve() for path in raw_files]
         if not files:
             raise PsSkillError("请至少选择一张 RAW 照片。")
         output_root = Path(output_dir).expanduser().resolve()
         output_root.mkdir(parents=True, exist_ok=True)
+        if len({file.stem.casefold() for file in files}) != len(files):
+            raise PsSkillError("所选照片会生成同名 JPG，请分批导出。")
+        overrides = {
+            Path(key).expanduser().resolve(): value
+            for key, value in (per_photo or {}).items()
+        }
         results = []
         total = len(files)
         for index, raw_path in enumerate(files, start=1):
@@ -453,7 +508,10 @@ class RawToJpgService:
                     f"正在处理 {index}/{total}：{raw_path.name}",
                 )
             destination = output_root / f"{raw_path.stem}.jpg"
-            if destination.exists() and not overwrite:
+            allow_replace = overwrite and (
+                confirmed_outputs is None or destination in confirmed_outputs
+            )
+            if destination.exists() and not allow_replace:
                 results.append(
                     {
                         "source": str(raw_path),
@@ -462,15 +520,21 @@ class RawToJpgService:
                         "message": "输出文件已存在",
                     }
                 )
+                if progress_callback:
+                    progress_callback(
+                        str(raw_path),
+                        index / total,
+                        f"已跳过 {index}/{total}：{raw_path.name}",
+                    )
                 continue
             try:
                 result = self.convert(
                     raw_path,
                     output_root,
-                    adjustments=adjustments,
+                    adjustments={**(adjustments or {}), **overrides.get(raw_path, {})},
                     auto_tone=auto_tone,
                     quality=quality,
-                    overwrite=overwrite,
+                    overwrite=allow_replace,
                 )
                 results.append({"source": str(raw_path), **result})
             except Exception as error:
@@ -508,11 +572,9 @@ class RawToJpgService:
             or raw_path.suffix.lower() not in supported_raw_extensions()
         ):
             raise PsSkillError("请选择有效的 RAW 照片文件。")
-        if platform.system() != "Darwin":
-            raise PsSkillError("ACR 自动数值读取当前支持 macOS Photoshop。")
         skill = resolve_ps_skill_dir()
-        python = resolve_ps_python() if skill else None
-        if not skill or not python:
+        python = _skill_runtime(skill)
+        if not skill or (not python and skill != _bundled_skill()):
             raise PsSkillError(
                 "未找到可用的 ps-skill 或 Python 3.10+，无法读取 ACR 自动数值。"
             )
@@ -563,28 +625,40 @@ class RawToJpgService:
 
     @staticmethod
     def _prepare_raw(skill, python, raw_path, temp_root, adjustments, auto_tone):
-        staged_raw = temp_root / raw_path.name
-        shutil.copy2(raw_path, staged_raw)
+        # 固定临时名称，规避 Windows 长路径、特殊字符及只读存储卡属性。
+        staged_raw = temp_root / ("input" + raw_path.suffix.lower())
+        shutil.copyfile(raw_path, staged_raw)
         sidecar = staged_raw.with_suffix(".xmp")
-        source_sidecar = raw_path.with_suffix(".xmp")
-        if source_sidecar.is_file():
-            shutil.copy2(source_sidecar, sidecar)
-        command = [
-            python,
-            str(skill / "scripts/psraw.py"),
-            "apply",
-            "--folder",
-            str(temp_root),
-            "--preset",
-            "none",
-            "--target",
-            "camera-raw",
-            "--no-auto",
-            "--no-protect-detail",
-        ]
-        proc = run_command(command, timeout=120)
-        if proc.returncode:
-            raise PsSkillError(summarize_process_error(proc))
+        for suffix in (".xmp", ".XMP"):
+            source = raw_path.with_suffix(suffix)
+            if source.is_file():
+                shutil.copyfile(source, sidecar)
+                break
+        if not sidecar.exists():
+            if python is None:
+                from DITWorkstation.Plugins.ps_skill.scripts import psraw
+
+                settings = psraw.default_settings(auto_tone=False, protect_detail=False)
+                psraw.write_atomic(sidecar, psraw.build_sidecar_text(None, settings))
+            else:
+                proc = run_command(
+                    [
+                        python,
+                        str(skill / "scripts/psraw.py"),
+                        "apply",
+                        "--folder",
+                        str(temp_root),
+                        "--preset",
+                        "none",
+                        "--target",
+                        "camera-raw",
+                        "--no-auto",
+                        "--no-protect-detail",
+                    ],
+                    timeout=120,
+                )
+                if proc.returncode:
+                    raise PsSkillError(summarize_process_error(proc))
         # Auto 重新计算色调数值，避免继承基线或已有手动色调值。
         if auto_tone:
             ET.register_namespace("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
@@ -617,114 +691,43 @@ class RawToJpgService:
                 xml_declaration=True,
                 short_empty_elements=False,
             )
-        adjust = [
-            python,
-            str(skill / "scripts/psraw.py"),
-            "adjust",
-            "--folder",
-            str(temp_root),
-            "--target",
-            "camera-raw",
-        ]
-        adjust.extend(["--set", f"auto_tone={str(auto_tone).lower()}"])
-        for key, value in adjustments.items():
-            adjust.extend(["--set", f"{key}={value}"])
-        proc = run_command(adjust + ["--dry-run"], timeout=120)
-        if proc.returncode:
-            raise PsSkillError(summarize_process_error(proc))
-        proc = run_command(adjust, timeout=120)
-        if proc.returncode:
-            raise PsSkillError(summarize_process_error(proc))
+        _write_adjustments(skill, python, staged_raw, adjustments, auto_tone)
         return staged_raw
 
     @staticmethod
     def _export_with_skill(
-        skill,
-        python,
-        raw_path,
-        output_root,
-        output_path,
-        adjustments,
-        auto_tone,
-        quality,
-        overwrite,
+        skill, python, raw_path, output_path, adjustments, auto_tone, quality, overwrite
     ):
-        from DITWorkstation.Utils import logger
+        from DITWorkstation.Services.photoshop_camera_raw import render_camera_raw
 
         with tempfile.TemporaryDirectory(prefix="dit-raw-jpg-") as temp_name:
-            temp_root = Path(temp_name)
-            skill_output = temp_root / "export"
-            skill_output.mkdir()
-            staged_raw = RawToJpgService._prepare_raw(
+            root = Path(temp_name)
+            staged = RawToJpgService._prepare_raw(
                 skill,
                 python,
                 raw_path,
-                temp_root,
-                {} if auto_tone and platform.system() == "Darwin" else adjustments,
+                root,
+                {} if auto_tone else adjustments,
                 auto_tone,
             )
-            if platform.system() == "Darwin":
-                from DITWorkstation.Services.photoshop_camera_raw import (
-                    render_camera_raw,
+            generated = root / "render.tif"
+            if auto_tone and adjustments:
+                metadata = render_camera_raw(staged)
+                automatic = RawToJpgService._read_acr_values(metadata)
+                if "exposure" not in automatic:
+                    raise PsSkillError("未收到 ACR 自动数值。")
+                # 在临时 sidecar 固定这一张的自动色调，保留原来的白平衡模式。
+                for key in ("temperature", "tint", "clarity"):
+                    automatic.pop(key, None)
+                _write_adjustments(
+                    skill, python, staged, {**automatic, **adjustments}, False
                 )
-
-                generated = skill_output / "render.tif"
-                metadata = render_camera_raw(staged_raw, generated)
-                values = RawToJpgService._read_acr_values(metadata)
-                if auto_tone and adjustments:
-                    # 将 ACR 实算数值固定下来，再按绝对值应用手动调整。
-                    staged_raw.with_suffix(".xmp").write_text(
-                        metadata, encoding="utf-8"
-                    )
-                    adjust = [
-                        python,
-                        str(skill / "scripts/psraw.py"),
-                        "adjust",
-                        "--folder",
-                        str(temp_root),
-                        "--set",
-                        "auto_tone=false",
-                    ]
-                    for key, value in adjustments.items():
-                        adjust.extend(["--set", f"{key}={value}"])
-                    proc = run_command(adjust, timeout=120)
-                    if proc.returncode:
-                        raise PsSkillError(summarize_process_error(proc))
-                    metadata = render_camera_raw(staged_raw, generated)
-                    values = RawToJpgService._read_acr_values(metadata)
-                RawToJpgService._reencode_jpeg(
-                    generated, output_path, quality, overwrite
-                )
-                logger.info(
-                    f"ACR 脚本导出: auto_tone={auto_tone} values={json.dumps(values)}"
-                )
-                return values
-            export = [
-                python,
-                str(skill / "extensions/export/psraw_export.py"),
-                "--folder",
-                str(temp_root),
-                "--output",
-                str(skill_output),
-            ]
-            if overwrite:
-                export.append("--overwrite")
-            proc = run_command(export, timeout=900)
-            if proc.returncode:
-                raise PsSkillError(summarize_process_error(proc))
-            generated = skill_output / _expected_export_name(raw_path)
-            try:
-                if not generated.is_file():
-                    raise PsSkillError("Camera Raw 未生成预期 JPG 文件。")
-                RawToJpgService._reencode_jpeg(
-                    generated, output_path, quality, overwrite
-                )
-            finally:
-                if generated != output_path and generated.exists():
-                    generated.unlink()
-            logger.info(
-                f"ps-skill adjustments applied: {json.dumps(adjustments, ensure_ascii=False)}"
-            )
+            metadata = render_camera_raw(staged, generated)
+            values = RawToJpgService._read_acr_values(metadata)
+            if auto_tone and "exposure" not in values:
+                raise PsSkillError("未收到 ACR 调整数值。")
+            RawToJpgService._reencode_jpeg(generated, output_path, quality, overwrite)
+            return values
 
     @staticmethod
     def _reencode_jpeg(source, destination, quality, overwrite):
@@ -830,10 +833,3 @@ class RawToJpgService:
                     temp_path.unlink()
         except Exception as exc:
             raise PsSkillError(f"RAW 解码或 JPG 导出失败：{exc}") from exc
-
-
-def _expected_export_name(raw_path: Path) -> str:
-    """匹配 ps-skill Camera Raw 默认日期加原文件名的输出规则。"""
-    import datetime as dt
-
-    return f"{dt.datetime.fromtimestamp(raw_path.stat().st_mtime):%Y%m%d}{raw_path.stem}.jpg"
