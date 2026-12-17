@@ -21,26 +21,32 @@ def list_volume_roots() -> list:
     system = platform.system()
     if system == "Darwin":
         vol = Path("/Volumes")
-        if vol.is_dir():
-            return [
-                str(p)
-                for p in vol.iterdir()
-                if p.is_dir() and not p.name.startswith(".")
-            ]
+        try:
+            if vol.is_dir():
+                return [
+                    str(p)
+                    for p in vol.iterdir()
+                    if p.is_dir() and not p.name.startswith(".")
+                ]
+        except OSError as exc:
+            logger.warning(f"枚举 macOS 挂载卷失败: {exc}")
         return []
     if system == "Windows":
-        # Python 3.12+ 提供 os.listdrives()，避免每轮轮询逐个探测 26 个盘符
-        listdrives = getattr(os, "listdrives", None)
-        if listdrives is not None:
-            try:
-                return [str(drive) for drive in listdrives()]
-            except OSError:
-                pass
         roots = []
-        for letter in string.ascii_uppercase:
-            drive = f"{letter}:\\"
-            if os.path.exists(drive):
-                roots.append(drive)
+        try:
+            import ctypes
+
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            get_type = ctypes.windll.kernel32.GetDriveTypeW
+            for index, letter in enumerate(string.ascii_uppercase):
+                if not mask & (1 << index):
+                    continue
+                drive = f"{letter}:\\"
+                # 排除远程映射盘和光驱，避免轮询无关卷。
+                if get_type(drive) == 3 and os.path.isdir(drive):
+                    roots.append(drive)
+        except (AttributeError, OSError) as exc:
+            logger.warning(f"枚举 Windows 驱动器失败: {exc}")
         return roots
     # Linux / 其他类 Unix
     roots = []
@@ -98,7 +104,15 @@ class VolumeMonitor(QObject):
         self._timer.stop()
 
     def _poll(self):
-        current = set(list_volume_roots())
+        try:
+            current = set(list_volume_roots())
+        except OSError as exc:
+            logger.warning(f"枚举挂载卷失败，保留上次状态: {exc}")
+            return
+        if not current and self._known:
+            # 保守处理空枚举瞬态，避免导致所有挂载设备重复触发。
+            logger.warning("挂载卷列表暂时为空，保留上次已知状态")
+            return
         for path in sorted(current - self._known):
             if looks_like_card(path):
                 logger.info(f"检测到存储卡: {path}")

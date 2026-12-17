@@ -15,10 +15,9 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from DITWorkstation.App import config
-from DITWorkstation.App.feature_flags import ensure_personal_default_workspace_path
 from DITWorkstation.App.navigation import get_nav_index
 from DITWorkstation.App.version import APP_VERSION
-from DITWorkstation.Utils import apply_saved_config, get_db_service, logger
+from DITWorkstation.Utils import apply_saved_config
 
 _settings_recovery_path = apply_saved_config()
 
@@ -100,7 +99,7 @@ def _ensure_emoji_font_fallback():
             else:
                 # 回退：设置 style strategy 让 Qt 自动搜索回退字体
                 current.setStyleStrategy(QFont.PreferMatch)
-                app.setFont(current)
+            app.setFont(current)
 
 
 def _create_app_icon() -> QIcon:
@@ -137,15 +136,6 @@ def main():
 
     # 设置已在模块导入阶段应用；保留首次读取时的损坏恢复提示。
     recovered_settings_path = _settings_recovery_path
-
-    # 个人模式启动兼容：确保 default 工作区拥有合法物理路径
-    # （旧库或个人模式首启前，default 工作区 path 可能仍为空字符串，
-    #  导致「复制到工作区」被禁用且无入口设置目录）。
-    # 团队模式由 ensure 内部直接跳过，不受影响。
-    try:
-        ensure_personal_default_workspace_path(get_db_service())
-    except Exception as e:
-        logger.warning(f"确保个人模式默认工作区路径失败: {e}")
 
     # 高DPI支持
     QApplication.setHighDpiScaleFactorRoundingPolicy(

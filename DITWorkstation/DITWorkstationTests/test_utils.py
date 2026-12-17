@@ -54,7 +54,7 @@ class TestFormatSize(unittest.TestCase):
 
     def test_gb(self):
         self.assertEqual(format_size(1024**3), "1.00 GB")
-        self.assertEqual(format_size(2.5 * 1024**3), "2.50 GB")
+        self.assertEqual(format_size(int(2.5 * 1024**3)), "2.50 GB")
 
 
 class TestScanner(unittest.TestCase):

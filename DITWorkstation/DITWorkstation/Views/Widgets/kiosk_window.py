@@ -204,11 +204,6 @@ class KioskWindow(QMainWindow):
             }
             if steps and "raw_extract" in steps
             else None,
-            rename_config={"rule": {"pattern": config.auto_card_rename_pattern}}
-            if steps
-            and "rename" in steps
-            and getattr(config, "auto_card_rename_pattern", "")
-            else None,
             report_path=getattr(config, "auto_card_report_path", "") or None,
             inject_progress=True,
             inject_cancel_check=True,

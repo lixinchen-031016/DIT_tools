@@ -67,15 +67,6 @@ def _resolve_log_dir() -> Path:
     return Path.home() / ".dit_workstation" / "logs"
 
 
-def _resolve_personal_workspace_dir() -> Path:
-    """解析个人模式默认工作区；优先使用显式环境变量覆盖。"""
-    override = os.environ.get("DIT_PERSONAL_WS_PATH", "").strip()
-    if override:
-        return Path(override)
-    # 与数据库使用同一应用数据根，避免打包后写入只读的 app bundle/安装目录。
-    return _resolve_data_dir() / "DIT_Projects"
-
-
 @dataclass
 class AppConfig:
     """应用全局配置"""
@@ -163,7 +154,6 @@ class AppConfig:
     # 非空时按此顺序执行 SOP；为空时由兼容的导入/备份开关推导步骤。
     auto_card_steps: list[str] = field(default_factory=list)
     auto_card_raw_output_dir: str = ""
-    auto_card_rename_pattern: str = ""
     auto_card_report_path: str = ""
     auto_card_template_id: str = ""
     auto_card_project_id: str = ""
@@ -190,24 +180,7 @@ class AppConfig:
     # 保存搜索上限
     saved_search_limit: int = 20
 
-    # 功能模式（设备级配置）：team=团队版（完整 DIT 工作流），personal=个人版
-    # （隐藏团队向入口），minimal=极简版（仅保留媒体导入）。修改后重启生效；
-    # 读取/校验逻辑见 App/feature_flags.py。
-    usage_mode: str = "team"
-
-    # 极简模式媒体保存目录：导入时把素材复制到本机该目录下（<目录>/<项目名>/）。
-    # 空字符串表示尚未设置，导入时会提示用户选择；持久化在 settings.json 的
-    # app_config.minimal_import_target_dir，读写逻辑见 App/feature_flags.py。
-    minimal_import_target_dir: str = ""
-
-    # 个人模式默认工作区目录：应用数据目录下的 DIT_Projects 子文件夹。
-    # 个人模式不显式创建带目录的工作区，default 工作区需要一个合法物理路径，
-    # 作为「复制到工作区」的目标根（<path>/<项目名>/）。
-    # 可通过环境变量 DIT_PERSONAL_WS_PATH 覆盖，便于自定义默认路径（步骤4）。
-    personal_default_workspace_path: Path = field(
-        default_factory=_resolve_personal_workspace_dir
-    )
-
+    usage_mode: str = "professional"
     # 检索分页
     search_page_size: int = 500  # 素材库每页显示的条数
 
@@ -226,10 +199,6 @@ class AppConfig:
             ".srw",
         ]
     )
-
-    # RAW 转 JPG / 照片微调：外部 ps-skill 目录覆盖项。留空时使用程序内置插件，
-    # 也可通过 PS_SKILL_DIR 或 settings.json 的 app_config.ps_skill_dir 覆盖。
-    ps_skill_dir: str = ""
 
     # 支持的图片格式
     image_extensions: list[str] = field(

@@ -30,7 +30,6 @@ from DITWorkstation.Services.repositories.checksum_cache_repository import (
 from DITWorkstation.Services.repositories.log_repository import LogRepository
 from DITWorkstation.Services.repositories.project_repository import ProjectRepository
 from DITWorkstation.Services.repositories.recycle_repository import RecycleRepository
-from DITWorkstation.Services.repositories.rename_repository import RenameRepository
 from DITWorkstation.Services.repositories.saved_search_repository import (
     SavedSearchRepository,
 )
@@ -81,7 +80,6 @@ class DatabaseService:
         self.logs = LogRepository(self)
         self.assets = AssetRepository(self)
         self.recycle = RecycleRepository(self)
-        self.renames = RenameRepository(self)
         self.backup_jobs = BackupJobRepository(self)
         self.tasks = TaskRepository(self)
         self.checksum_cache = ChecksumCacheRepository(self)
@@ -354,14 +352,6 @@ class DatabaseService:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_recycle_bin_expires ON recycle_bin(expires_at);
-
-                CREATE TABLE IF NOT EXISTS rename_history (
-                    rename_id TEXT PRIMARY KEY,
-                    project_id TEXT,
-                    mappings_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    reverted_at TEXT
-                );
 
                 CREATE TABLE IF NOT EXISTS project_templates (
                     template_id TEXT PRIMARY KEY,
@@ -681,7 +671,7 @@ class DatabaseService:
         )
 
     def _migrate_v5(self, conn):
-        """v5：回收站、重命名回退记录和可诊断审计字段。"""
+        """v5：回收站和可诊断审计字段。"""
         columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(operation_logs)")
         }
@@ -708,15 +698,6 @@ class DatabaseService:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_recycle_bin_expires ON recycle_bin(expires_at)"
-        )
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS rename_history (
-                rename_id TEXT PRIMARY KEY,
-                project_id TEXT,
-                mappings_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                reverted_at TEXT
-            )"""
         )
 
     def _migrate_v6(self, conn):
@@ -1072,7 +1053,7 @@ class DatabaseService:
     def get_or_create_default_workspace(self) -> Workspace:
         """获取或创建 id='default' 的默认工作区。
 
-        个人模式不显式创建工作区，项目（workspace_id=None）自动归入此处；
+        兼容历史数据，未指定工作区的项目（workspace_id=None）自动归入此处；
         首启向导与启动兼容检查依赖本方法确保该工作区一定存在（path 可能为空）。
         """
         return self.workspaces.get_or_create_default()
@@ -1430,20 +1411,6 @@ class DatabaseService:
         """永久清理超过保留期的快照；不会触碰任何源媒体文件。"""
         return self.recycle.cleanup_expired(now)
 
-    def create_rename_history(
-        self,
-        mappings: list[tuple[str, str]],
-        project_id: str | None = None,
-    ) -> OperationResult:
-        """持久化一次成功的文件重命名映射，供安全回退。"""
-        return self.renames.create(mappings, project_id)
-
-    def get_rename_history(self, rename_id: str) -> OperationResult:
-        return self.renames.get(rename_id)
-
-    def mark_rename_history_reverted(self, rename_id: str) -> OperationResult:
-        return self.renames.mark_reverted(rename_id)
-
     def get_missing_file_asset_ids(self, project_id: str) -> list[str]:
         """返回当前项目中文件已丢失（路径为空或磁盘上不存在）的素材 asset_id 列表。
 
@@ -1766,7 +1733,7 @@ class DatabaseService:
         object_id: str = "",
         recovery_id: str = "",
     ) -> bool:
-        """记录一条操作审计日志（导入/备份/重命名/评级等关键操作）。
+        """记录一条操作审计日志（导入/备份/评级等关键操作）。
 
         Args:
             event: 事件类型（如 "导入素材"、"数据备份"）

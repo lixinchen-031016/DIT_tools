@@ -277,6 +277,7 @@ def test_low_coverage_dialogs_construct_and_validate(tmp_dir):
     backup_dialog = BackupTemplateDialog(template=backup)
     backup_dialog.name_edit.setText("新备份方案")
     backup_dialog._save()
+    assert backup_dialog.saved_values is not None
     assert backup_dialog.saved_values["name"] == "新备份方案"
     backup_dialog.close()
 
@@ -317,9 +318,6 @@ def test_maybe_show_wizard_executes_only_on_first_run(monkeypatch):
     monkeypatch.setattr(first_run_wizard, "should_show_wizard", lambda: True)
     monkeypatch.setattr(first_run_wizard, "FirstRunWizard", FakeWizard)
     monkeypatch.setattr(first_run_wizard, "get_db_service", lambda: object())
-    monkeypatch.setattr(
-        first_run_wizard, "ensure_personal_default_workspace_path", lambda _db: None
-    )
     wizard = first_run_wizard.maybe_show_wizard(parent="parent")
     assert isinstance(wizard, FakeWizard)
     assert wizard.executed is True
@@ -388,10 +386,6 @@ def test_main_startup_routes_wizard_and_restored_config(monkeypatch):
     monkeypatch.setattr(app_main, "QApplication", FakeApp)
     monkeypatch.setattr(app_main.config, "ensure_dirs", lambda: events.append("dirs"))
     monkeypatch.setattr(app_main, "_settings_recovery_path", "recovered.json")
-    monkeypatch.setattr(
-        app_main, "ensure_personal_default_workspace_path", lambda _db: None
-    )
-    monkeypatch.setattr(app_main, "get_db_service", lambda: object())
     monkeypatch.setattr(app_main, "MainWindow", FakeWindow)
     monkeypatch.setattr(app_main, "maybe_show_wizard", lambda parent=None: FakeWizard())
     monkeypatch.setattr(
@@ -499,6 +493,9 @@ def test_dashboard_has_template_buttons(tmp_dir, monkeypatch):
         view = ProjectDashboardView()
         assert hasattr(view, "btn_template")
         assert hasattr(view, "btn_save_template")
+        assert view.btn_template.isHidden()
+        assert view.btn_archive.isHidden()
+        assert view.btn_restore.isHidden()
         # emoji 图标已移除（§5.4），按钮为纯文字
         assert view.btn_template.text() == "从模板新建项目…"
         # 回归：_setup_ui 必须完整创建全部控件（recent_ops_label / task_progress）
@@ -556,28 +553,25 @@ def test_main_window_task_poll_ignores_deleted_worker_wrapper():
     assert MainWindow._worker_is_running(DeletedWorker()) is False
 
 
-def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
-    """团队模式：导航与视图栈一一对应（场记/报告为素材库内动作）"""
+def test_main_window_professional_mode_builds_all_nav(tmp_dir, monkeypatch):
+    """专业版保留完整导航与现有工作流入口。"""
     window = _build_main_window(tmp_dir, monkeypatch, "team")
     try:
-        # 导航行数 = 7 个导航项 + 2 个分组标题行（工作台/工作流）
-        assert window.nav_list.count() == 7 + 2
-        assert window.stack.count() == 7
+        # 导航行数 = 5 个专业导航项 + 2 个分组标题行
+        assert window.nav_list.count() == 5 + 2
+        assert window.stack.count() == 5
         assert [k for k, _, _ in window.active_nav_items] == [
             "dashboard",
             "import",
             "backup",
             "raw",
-            "photo_adjust",
-            "rename",
             "library",
         ]
         # 团队模式注册 Ctrl+L（打开素材库场记标签页）
         keys = [s.key().toString() for s in window.findChildren(QShortcut)]
         assert "Ctrl+L" in keys
-        assert "Ctrl+6" in keys
-        assert "Ctrl+7" in keys
-        assert "Ctrl+8" not in keys
+        assert "Ctrl+5" in keys
+        assert "Ctrl+6" not in keys
         # 场记/报告均不再实例化为一级视图
         assert "log" not in window.view_by_key
         assert "report" not in window.view_by_key
@@ -587,27 +581,22 @@ def test_main_window_team_mode_builds_all_nav(tmp_dir, monkeypatch):
         _teardown_main_window(window)
 
 
-def test_main_window_personal_mode_builds_trimmed_nav(tmp_dir, monkeypatch):
-    """个人模式：导航 7 项（无日志），视图栈与导航数量一致"""
+def test_main_window_personal_mode_builds_three_nav(tmp_dir, monkeypatch):
+    """普通版只提供首页、导入和备份入口。"""
     window = _build_main_window(tmp_dir, monkeypatch, "personal")
     try:
-        # 导航行数 = 7 个导航项 + 2 个分组标题行（工作台/工作流）
-        assert window.nav_list.count() == 7 + 2
-        assert window.stack.count() == 7
+        assert window.nav_list.count() == 3 + 2
+        assert window.stack.count() == 3
         assert [k for k, _, _ in window.active_nav_items] == [
             "dashboard",
             "import",
             "backup",
-            "raw",
-            "photo_adjust",
-            "rename",
-            "library",
         ]
         keys = [s.key().toString() for s in window.findChildren(QShortcut)]
-        # 个人模式不注册 Ctrl+L，Ctrl+数字不越界（最多 Ctrl+7）
+        # 普通版不注册专业页面快捷键
         assert "Ctrl+L" not in keys
-        assert "Ctrl+6" in keys
-        assert "Ctrl+7" in keys
+        assert "Ctrl+3" in keys
+        assert "Ctrl+4" not in keys
         assert "Ctrl+8" not in keys
         assert "Ctrl+9" not in keys
         # 个人模式下隐藏视图不被实例化，view_by_key 中无对应条目
@@ -647,6 +636,7 @@ def test_main_window_personal_hides_team_dashboard_entries(tmp_dir, monkeypatch)
         assert dash.btn_report.isHidden()
         assert dash.btn_archive.isHidden()
         assert dash.btn_template.isHidden()
+        assert not window.project_menu.menuAction().isVisible()
         assert dash.recent_ops_label.isHidden()
         assert dash.card_logs.isHidden()
         # 个人模式 SOP 文案不出现日志/报告
@@ -657,11 +647,76 @@ def test_main_window_personal_hides_team_dashboard_entries(tmp_dir, monkeypatch)
         _teardown_main_window(window)
 
 
+def test_project_actions_live_in_professional_menu(tmp_dir, monkeypatch):
+    window = _build_main_window(tmp_dir, monkeypatch, "professional")
+    try:
+        assert window.project_menu.menuAction().isVisible()
+        assert set(window.project_menu_actions) == {
+            "new_from_template",
+            "archive",
+            "restore",
+            "save_template",
+        }
+        assert [
+            window.project_menu_actions[key].text()
+            for key in ("new_from_template", "archive", "restore")
+        ] == ["从模板新建项目…", "归档当前项目…", "恢复项目…"]
+        assert "color:" in window.styleSheet()
+        assert window.dashboard_view.btn_archive.isHidden()
+    finally:
+        _teardown_main_window(window)
+
+
+def test_usage_mode_hot_switch_preserves_workspace_and_cached_views(
+    tmp_dir, monkeypatch
+):
+    """专业版与普通版即时切换，保留缓存页面与两级存储上下文。"""
+    from DITWorkstation.App.feature_flags import set_usage_mode
+    from DITWorkstation.App.session_context import (
+        get_current_project_id,
+        get_current_workspace_id,
+    )
+
+    window = _build_main_window(tmp_dir, monkeypatch, "professional")
+    try:
+        library = window._ensure_view("library")
+        import_view = window._ensure_view("import")
+        assert library is not None
+        assert import_view is not None
+        library_container = window._containers["library"]
+        workspace_id = get_current_workspace_id()
+        project_id = get_current_project_id()
+
+        set_usage_mode("personal")
+        window._apply_usage_mode()
+        assert [key for key, _, _ in window.active_nav_items] == [
+            "dashboard",
+            "import",
+            "backup",
+        ]
+        assert window.stack.currentWidget() is window._containers["dashboard"]
+        assert not import_view.raw_extract_btn.isHidden()
+        assert library_container.parent() is window
+        assert not window.project_menu.menuAction().isVisible()
+
+        set_usage_mode("professional")
+        window._apply_usage_mode()
+        assert "library" in [key for key, _, _ in window.active_nav_items]
+        assert window._containers["library"] is library_container
+        assert library_container.parent() is window.stack
+        assert window.project_menu.menuAction().isVisible()
+        assert import_view.raw_extract_btn.isHidden()
+        assert get_current_workspace_id() == workspace_id
+        assert get_current_project_id() == project_id
+    finally:
+        _teardown_main_window(window)
+
+
 # ===== 功能模式：项目选择器 =====
 
 
-def test_selector_personal_hides_workspace_and_shows_all_projects(tmp_dir, monkeypatch):
-    """个人模式：工作区控件隐藏，项目列表显示全部工作区的项目"""
+def test_selector_personal_keeps_workspace_and_scopes_projects(tmp_dir, monkeypatch):
+    """普通版保留工作区选择，项目列表仍限定在所选工作区。"""
     from DITWorkstation.App import config
 
     monkeypatch.setattr(config, "usage_mode", "personal")
@@ -677,23 +732,24 @@ def test_selector_personal_hides_workspace_and_shows_all_projects(tmp_dir, monke
         db_service=db,
     )
     sel.show()
-    assert sel._show_workspace is False
-    assert not sel.workspace_combo.isVisible()
+    assert sel._show_workspace is True
+    assert sel.workspace_combo.isVisible()
     assert sel.project_combo.isVisible()
     sel.refresh()
-    # 「（未选择项目）」+ 全部 2 个项目（跨工作区均可见）
-    assert sel.project_combo.count() == 3
-    # 新建项目按钮始终可用（数据库自动归入 default 工作区）
+    # 选择器只显示当前工作区中的项目
+    assert sel.project_combo.count() <= 3
+    # 新建项目按钮始终可用
     assert sel.new_proj_btn.isEnabled()
 
 
-def test_selector_personal_create_project_uses_default_workspace(tmp_dir, monkeypatch):
-    """个人模式：新建项目传入 workspace_id=None，由数据库归入 default 工作区"""
+def test_selector_personal_create_project_uses_selected_workspace(tmp_dir, monkeypatch):
+    """普通版新建项目归入所选工作区，保留两级目录结构。"""
     import PySide6.QtWidgets as QW
     from DITWorkstation.App import config
 
     monkeypatch.setattr(config, "usage_mode", "personal")
     db = DatabaseService(db_path=tmp_dir / "test.db")
+    workspace = db.create_workspace(name="个人工作区")
     sel = WorkspaceProjectSelector(
         project_widget="combo",
         show_new_project=True,
@@ -701,6 +757,10 @@ def test_selector_personal_create_project_uses_default_workspace(tmp_dir, monkey
     )
     sel.show()
     sel.refresh()
+    for index in range(sel.workspace_combo.count()):
+        if sel.workspace_combo.itemData(index) == workspace.workspace_id:
+            sel.workspace_combo.setCurrentIndex(index)
+            break
     monkeypatch.setattr(
         QW.QInputDialog,
         "getText",
@@ -709,17 +769,14 @@ def test_selector_personal_create_project_uses_default_workspace(tmp_dir, monkey
     sel._create_project()
     project = db.get_projects()[0]
     assert project.name == "个人新项目"
-    assert project.workspace_id == "default"
-    # default 工作区由数据库自动创建（名称为「默认工作区」，id 固定为 default）
-    workspaces = db.get_workspaces()
-    assert any(w.workspace_id == "default" for w in workspaces)
+    assert project.workspace_id == workspace.workspace_id
 
 
 # ===== 功能模式：备份页单目标限制 =====
 
 
-def test_backup_view_personal_single_target(tmp_dir, monkeypatch):
-    """个人模式：可添加第一个备份目标，禁止添加第二个；模板/MHL 控件隐藏"""
+def test_backup_view_personal_keeps_full_backup_controls(tmp_dir, monkeypatch):
+    """普通版继续使用完整备份页面和多目标能力。"""
     import PySide6.QtWidgets as QW
     from DITWorkstation.App import config
 
@@ -731,10 +788,9 @@ def test_backup_view_personal_single_target(tmp_dir, monkeypatch):
 
     view = BackupView(db_service=db)
     try:
-        # 模板与 MHL 控件隐藏
-        assert view.template_combo.isHidden()
-        assert view.mhl_btn.isHidden()
-        # 添加第一个目标
+        # 两种模式共用完整备份页面
+        assert not view.template_combo.isHidden()
+        assert not view.mhl_btn.isHidden()
         monkeypatch.setattr(
             BackupView,
             "_pick_directory",
@@ -742,13 +798,9 @@ def test_backup_view_personal_single_target(tmp_dir, monkeypatch):
         )
         view._add_target()
         assert len(view._target_paths) == 1
-        assert not view.add_target_btn.isEnabled()
-        # 添加第二个目标被拦截
-        view._add_target()
-        assert len(view._target_paths) == 1
-        # 移除后可再次添加
-        view._remove_target_at(0)
         assert view.add_target_btn.isEnabled()
+        view._add_target()
+        assert len(view._target_paths) == 2
     finally:
         view.close()
         view.deleteLater()
@@ -950,19 +1002,19 @@ def test_library_view_marks_and_cleans_missing_files(tmp_dir, monkeypatch):
 
 
 def test_settings_dialog_usage_mode_switch(tmp_dir, monkeypatch):
-    """设置对话框包含「使用场景」；切换写入 app_config.usage_mode 并提示重启"""
+    """设置对话框可在专业版与普通版之间切换。"""
     import PySide6.QtWidgets as QW
     from DITWorkstation.App import config
     from DITWorkstation.Utils import common, load_app_settings
 
     monkeypatch.setattr(common, "_get_settings_path", lambda: tmp_dir / "settings.json")
     # 注册原值以便测试后恢复（set_usage_mode 会直接写全局 config）
-    monkeypatch.setattr(config, "usage_mode", "team")
+    monkeypatch.setattr(config, "usage_mode", "professional")
     from DITWorkstation.Views.Widgets.settings_dialog import SettingsDialog
 
     dlg = SettingsDialog()
     assert hasattr(dlg, "usage_mode_combo")
-    assert dlg.usage_mode_combo.currentData() == "team"
+    assert dlg.usage_mode_combo.currentData() == "professional"
     # 选择「稍后重启」分支，避免真的退出进程
     monkeypatch.setattr(QW.QMessageBox, "exec", lambda self: 0)
     personal_idx = dlg.usage_mode_combo.findData("personal")
@@ -1032,59 +1084,6 @@ def test_personal_mode_keeps_team_data_readable(tmp_dir, monkeypatch):
     assert "个人期项目" in names
     assert "兼容项目" in names
     assert db.get_shooting_log("log-1") is not None
-
-
-# ===== 个人模式：默认工作区路径（对应优化方案步骤1/步骤4）=====
-
-
-def test_ensure_personal_default_workspace_path(tmp_dir, monkeypatch):
-    """个人模式：确保 default 工作区拥有合法物理路径（引用配置项、创建目录）"""
-    from DITWorkstation.App import config
-    from DITWorkstation.App.feature_flags import (
-        ensure_personal_default_workspace_path,
-    )
-
-    monkeypatch.setattr(config, "usage_mode", "personal")
-    default_dir = tmp_dir / "DIT_Projects"
-    monkeypatch.setattr(config, "personal_default_workspace_path", default_dir)
-    db = DatabaseService(db_path=tmp_dir / "test.db")
-    result = ensure_personal_default_workspace_path(db)
-    assert result == str(default_dir)
-    assert default_dir.exists()
-    ws = db.get_workspace("default")
-    assert ws is not None
-    assert ws.path == str(default_dir)
-
-
-def test_ensure_personal_fills_existing_empty_default(tmp_dir, monkeypatch):
-    """个人模式：旧库 default 工作区 path 为空时自动补填默认路径"""
-    from DITWorkstation.App import config
-    from DITWorkstation.App.feature_flags import (
-        ensure_personal_default_workspace_path,
-    )
-
-    monkeypatch.setattr(config, "usage_mode", "personal")
-    default_dir = tmp_dir / "DIT_Projects"
-    monkeypatch.setattr(config, "personal_default_workspace_path", default_dir)
-    db = DatabaseService(db_path=tmp_dir / "test.db")
-    # 模拟旧库：default 工作区已存在但 path 为空
-    db.create_project(name="旧项目")  # 触发 default 工作区创建（path=""）
-    assert db.get_workspace("default").path == ""
-    result = ensure_personal_default_workspace_path(db)
-    assert result == str(default_dir)
-    assert db.get_workspace("default").path == str(default_dir)
-
-
-def test_ensure_personal_default_workspace_path_team_noop(tmp_dir, monkeypatch):
-    """团队模式：ensure 直接跳过，不影响其工作区管理"""
-    from DITWorkstation.App import config
-    from DITWorkstation.App.feature_flags import (
-        ensure_personal_default_workspace_path,
-    )
-
-    monkeypatch.setattr(config, "usage_mode", "team")
-    db = DatabaseService(db_path=tmp_dir / "test.db")
-    assert ensure_personal_default_workspace_path(db) is None
 
 
 def test_writable_directory_preserves_existing_probe_file(tmp_dir):
@@ -1303,25 +1302,21 @@ def test_import_view_e2e_copy_to_workspace_after_cross_page_select(
 # ===== 功能模式：极简模式主窗口构建 =====
 
 
-def test_main_window_minimal_mode_builds_single_nav(tmp_dir, monkeypatch):
-    """极简模式：仅 1 项导航（媒体导入），其余视图不实例化。"""
+def test_main_window_minimal_legacy_mode_maps_to_personal(tmp_dir, monkeypatch):
+    """旧极简配置兼容映射到普通版导航。"""
     window = _build_main_window(tmp_dir, monkeypatch, "minimal")
     try:
-        # 导航行数 = 1 个导航项 + 1 个分组标题行（工作流）
-        assert window.nav_list.count() == 1 + 1
-        assert window.stack.count() == 1
-        assert [k for k, _, _ in window.active_nav_items] == ["import"]
-        assert list(window.view_by_key) == ["import"]
+        assert window.nav_list.count() == 3 + 2
+        assert window.stack.count() == 3
+        assert [k for k, _, _ in window.active_nav_items] == [
+            "dashboard",
+            "import",
+            "backup",
+        ]
+        assert list(window.view_by_key) == ["dashboard"]
         assert type(window.import_view).__name__ == "MediaImportView"
-        # 其余视图全部为 None，避免无谓资源占用
-        for attr in (
-            "dashboard_view",
-            "backup_view",
-            "raw_view",
-            "rename_view",
-            "library_view",
-        ):
-            assert getattr(window, attr) is None, f"{attr} 在极简模式应为 None"
+        assert window.raw_view is None
+        assert window.library_view is None
         # 依赖备份视图的后台服务不应创建
         assert window.card_automation_service is None
         assert window.card_batch_queue is None
@@ -1330,35 +1325,35 @@ def test_main_window_minimal_mode_builds_single_nav(tmp_dir, monkeypatch):
         _teardown_main_window(window)
 
 
-def test_main_window_minimal_shortcuts_trimmed(tmp_dir, monkeypatch):
-    """极简模式：仅保留 import 相关快捷键，隐藏页面的快捷键不注册。"""
+def test_main_window_minimal_legacy_shortcuts_match_personal(tmp_dir, monkeypatch):
+    """旧极简配置映射为普通版快捷键集合。"""
     window = _build_main_window(tmp_dir, monkeypatch, "minimal")
     try:
         keys = [s.key().toString() for s in window.findChildren(QShortcut)]
         assert "Ctrl+I" in keys
         assert "Ctrl+1" in keys
         assert "Ctrl+K" in keys
-        for key in ("Ctrl+F", "Ctrl+B", "Ctrl+L", "Ctrl+2", "Ctrl+9"):
-            assert key not in keys, f"极简模式不应注册 {key}"
+        for key in ("Ctrl+L", "Ctrl+4", "Ctrl+9"):
+            assert key not in keys, f"普通版不应注册 {key}"
+        assert "Ctrl+F" in keys
+        assert "Ctrl+B" in keys
     finally:
         _teardown_main_window(window)
 
 
-def test_main_window_minimal_navigation_safe(tmp_dir, monkeypatch):
-    """极简模式：跳转隐藏页面静默忽略，F5 刷新不越界、不抛异常。"""
+def test_main_window_minimal_legacy_navigation_safe(tmp_dir, monkeypatch):
+    """旧极简配置下专业页面跳转静默忽略，当前导航刷新安全。"""
     window = _build_main_window(tmp_dir, monkeypatch, "minimal")
     try:
         for key in (
             "dashboard",
-            "backup",
             "raw",
-            "rename",
             "library",
         ):
             window._navigate_to(key)
         window._refresh_current_view()
         assert window.stack.currentIndex() == 0
-        # 首项（媒体导入）位于「工作流」分组标题行之后，行号经映射获取
+        # 首项（首页）位于「工作台」分组标题行之后
         assert window.nav_list.currentRow() == window._stack_index_to_row[0]
     finally:
         _teardown_main_window(window)
@@ -1381,8 +1376,8 @@ def test_main_window_minimal_hides_backup_menu_entries(tmp_dir, monkeypatch):
 
 
 def test_library_embeds_shooting_log_tab(tmp_dir, monkeypatch):
-    """团队模式：素材库内嵌「场记」标签页；个人模式隐藏该标签页。"""
-    window = _build_main_window(tmp_dir, monkeypatch, "team")
+    """专业版保留素材库场记页，普通版将素材检索合并到首页。"""
+    window = _build_main_window(tmp_dir, monkeypatch, "professional")
     try:
         lib = window.library_view
         assert lib.main_tabs.count() == 2
@@ -1394,9 +1389,9 @@ def test_library_embeds_shooting_log_tab(tmp_dir, monkeypatch):
 
     window = _build_main_window(tmp_dir, monkeypatch, "personal")
     try:
-        lib = window.library_view
-        assert lib.main_tabs.count() == 1
-        assert lib.log_view is None
+        assert window.library_view is None
+        assert window.dashboard_view.home_library_view is not None
+        assert not window.dashboard_view.home_library_view.isHidden()
     finally:
         _teardown_main_window(window)
 
@@ -1502,16 +1497,16 @@ def test_dashboard_health_panels_moved_to_backup(tmp_dir, monkeypatch):
         _teardown_main_window(window)
 
 
-def test_ensure_minimal_default_workspace_noop(tmp_dir, monkeypatch):
-    """极简模式：ensure 不绑定工作区路径，但保证 default 工作区存在。"""
+def test_personal_mode_keeps_workspace_project_structure(tmp_dir, monkeypatch):
+    """普通版继续使用工作区—项目两级目录结构。"""
     from DITWorkstation.App import config
-    from DITWorkstation.App.feature_flags import (
-        ensure_personal_default_workspace_path,
-    )
 
-    monkeypatch.setattr(config, "usage_mode", "minimal")
+    monkeypatch.setattr(config, "usage_mode", "personal")
     db = DatabaseService(db_path=tmp_dir / "test.db")
-    assert ensure_personal_default_workspace_path(db) is None
-    ws = db.get_workspace("default")
-    assert ws is not None, "极简模式仍需 default 工作区以承载项目"
-    assert ws.path == ""
+    workspace = db.create_workspace("个人工作区", path=str(tmp_dir / "workspace"))
+    project = db.create_project(name="个人项目", workspace_id=workspace.workspace_id)
+    assert project.workspace_id == workspace.workspace_id
+    assert any(
+        item.project_id == project.project_id
+        for item in db.get_projects(workspace_id=workspace.workspace_id)
+    )

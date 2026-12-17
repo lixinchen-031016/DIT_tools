@@ -2,19 +2,17 @@
 
 from collections.abc import Callable
 
-from DITWorkstation.Models import BackupTemplate, RenameRule
+from DITWorkstation.Models import BackupTemplate
 from DITWorkstation.Services.backup_service import BackupService
 from DITWorkstation.Services.media_import_service import MediaImportService
 from DITWorkstation.Services.raw_extraction_service import RawExtractionService
-from DITWorkstation.Services.rename_service import RenameService
 from DITWorkstation.Utils import get_report_service
 
 STEP_IMPORT = "import"
 STEP_BACKUP = "backup"
 STEP_RAW_EXTRACT = "raw_extract"
-STEP_RENAME = "rename"
 STEP_REPORT = "report"
-SOP_STEPS = (STEP_IMPORT, STEP_BACKUP, STEP_RAW_EXTRACT, STEP_RENAME, STEP_REPORT)
+SOP_STEPS = (STEP_IMPORT, STEP_BACKUP, STEP_RAW_EXTRACT, STEP_REPORT)
 
 
 class CardAutomationService:
@@ -25,7 +23,6 @@ class CardAutomationService:
         self.backup_service = BackupService(db_service=db_service)
         self.import_service = MediaImportService(db_service=db_service)
         self.raw_service = RawExtractionService()
-        self.rename_service = RenameService()
 
     @property
     def report_service(self):
@@ -41,7 +38,6 @@ class CardAutomationService:
         do_backup: bool = False,
         steps: list[str] | None = None,
         raw_config: dict | None = None,
-        rename_config: dict | None = None,
         report_path: str | None = None,
         report_service=None,
         progress_callback: Callable[[str, float, str], None] | None = None,
@@ -50,8 +46,7 @@ class CardAutomationService:
         """执行可配置 SOP 链，旧的 ``do_import/do_backup`` 参数继续兼容。
 
         ``raw_config`` 支持 ``jpg_folder``、``raw_folder``、``output_folder``、
-        ``verify`` 和 ``algorithm``；``rename_config`` 支持 ``files`` 与
-        ``rule``（``RenameRule`` 或同名字段字典）。失败异常直接终止后续步骤，
+        和 ``algorithm``。失败异常直接终止后续步骤，
         由 WorkerThread/UI 统一告警。
         """
         if not project_id:
@@ -82,7 +77,6 @@ class CardAutomationService:
             "import": None,
             "backup": None,
             "raw_extract": None,
-            "rename": None,
             "report": None,
             "cancelled": False,
         }
@@ -167,26 +161,6 @@ class CardAutomationService:
                             STEP_RAW_EXTRACT, current / total if total else 1.0, message
                         ),
                     )
-            elif step == STEP_RENAME:
-                options = dict(rename_config or {})
-                rename_files = options.get("files") or paths
-                raw_rule = options.get("rule") or {}
-                rule = (
-                    raw_rule
-                    if isinstance(raw_rule, RenameRule)
-                    else RenameRule(**raw_rule)
-                )
-                result["rename"] = self.rename_service.execute_rename(
-                    rename_files,
-                    rule,
-                    progress_callback=lambda current, total, message: emit(
-                        STEP_RENAME, current / total if total else 1.0, message
-                    ),
-                )
-                synced, _unmatched = self.rename_service.sync_asset_paths(
-                    self.db_service, result["rename"]
-                )
-                result["rename_synced"] = synced
             elif step == STEP_REPORT:
                 project = self.db_service.get_project(project_id)
                 result["report"] = (

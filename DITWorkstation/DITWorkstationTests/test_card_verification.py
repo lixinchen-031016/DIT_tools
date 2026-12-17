@@ -51,13 +51,18 @@ class TestCardVerificationState(unittest.TestCase):
 
             # 未知状态 → 警告
             warning = card_wipe_warning(str(card))
+            assert warning is not None
             self.assertIn("请勿格式化", warning)
 
             mark_card_state(fp, CARD_PENDING)
-            self.assertIn("未做校验备份", card_wipe_warning(str(card)))
+            warning = card_wipe_warning(str(card))
+            assert warning is not None
+            self.assertIn("未做校验备份", warning)
 
             mark_card_state(fp, CARD_FAILED)
-            self.assertIn("未完成", card_wipe_warning(str(card)))
+            warning = card_wipe_warning(str(card))
+            assert warning is not None
+            self.assertIn("未完成", warning)
 
             mark_card_state(fp, CARD_VERIFIED)
             self.assertIsNone(card_wipe_warning(str(card)))

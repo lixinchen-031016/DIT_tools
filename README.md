@@ -320,5 +320,6 @@ PyInstaller 不支持交叉编译，需各平台原生构建；Linux 可源码�
 
 ## 文档
 
+- [专业版与普通版模式调整方案](DITWorkstation/docs/功能模式开关设计方案.md) —— 版本功能划分、窗口组织、首页布局与热切换状态
 - [用户手册](DITWorkstation/docs/用户手册.md) —— 应用内「帮助 → 用户手册…」渲染的同一份文档
 - [变更记录](DITWorkstation/docs/CHANGELOG.md)

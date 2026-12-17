@@ -7,7 +7,6 @@
 from DITWorkstation.App import config
 from DITWorkstation.Services.card_automation_service import SOP_STEPS
 from DITWorkstation.Views.Widgets.settings_dialog import (
-    _RENAME_PATTERN_PRESETS,
     SettingsDialog,
     _post_ingest_hook_presets,
 )
@@ -47,29 +46,6 @@ def test_sop_step_checks_roundtrip_from_config():
     finally:
         dialog.close()
         config.auto_card_steps = []
-
-
-def test_rename_combo_has_presets_and_saves_custom_text():
-    """重命名模板下拉包含 4 个预设，手动输入自定义模板也可保存"""
-    dialog = _make_dialog()
-    try:
-        items = [
-            dialog.auto_card_rename_combo.itemText(i)
-            for i in range(dialog.auto_card_rename_combo.count())
-        ]
-        assert items == list(_RENAME_PATTERN_PRESETS)
-        assert dialog.auto_card_rename_combo.isEditable()
-        # 手动输入
-        dialog.auto_card_rename_combo.setEditText("{date}_{original}")
-        dialog._save_advanced_card_automation()
-        assert config.auto_card_rename_pattern == "{date}_{original}"
-        # 选择预设 → 自动填入
-        dialog._on_rename_preset_activated(0)
-        assert dialog.auto_card_rename_combo.currentText() == _RENAME_PATTERN_PRESETS[0]
-        assert config.auto_card_rename_pattern == _RENAME_PATTERN_PRESETS[0]
-    finally:
-        dialog.close()
-        config.auto_card_rename_pattern = ""
 
 
 def test_hook_combo_presets_and_editable():

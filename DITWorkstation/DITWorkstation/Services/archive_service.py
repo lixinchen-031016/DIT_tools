@@ -12,7 +12,7 @@ import uuid
 import zipfile
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 
 from DITWorkstation.Models import MediaAsset, Project, ShootingLog
 from DITWorkstation.Services.checksum_service import ChecksumService
@@ -23,6 +23,7 @@ from DITWorkstation.Utils import (
     now_local,
     sanitize_filename,
 )
+from DITWorkstation.Utils.common import normalize_name_key, portable_relative_path
 
 _ARCHIVE_VERSION = 1
 _MANIFEST = "manifest.json"
@@ -503,23 +504,16 @@ class ArchiveService:
         prefix = f"{_FILES_DIR}/"
         if not member_name.startswith(prefix) or "\x00" in member_name:
             raise ValueError(f"非法归档成员路径: {member_name!r}")
-        rel_name = member_name[len(prefix) :].replace("\\", "/")
-        posix_rel = PurePosixPath(rel_name)
-        windows_rel = PureWindowsPath(rel_name)
-        if (
-            not rel_name
-            or posix_rel.is_absolute()
-            or windows_rel.is_absolute()
-            or windows_rel.drive
-            or any(part in ("", ".", "..") for part in posix_rel.parts)
-        ):
-            raise ValueError(f"非法归档成员路径: {member_name!r}")
-        return Path(*posix_rel.parts)
+        try:
+            return portable_relative_path(member_name[len(prefix) :])
+        except ValueError as exc:
+            raise ValueError(f"非法归档成员路径: {member_name!r}") from exc
 
     @classmethod
     def _validate_archive_members(cls, zf: zipfile.ZipFile):
         """限制归档解压大小并验证所有素材成员路径。"""
         total = 0
+        seen = set()
         for member in zf.infolist():
             if member.file_size > _MAX_ARCHIVE_FILE_BYTES:
                 raise ValueError(f"归档单文件过大: {member.filename}")
@@ -527,7 +521,12 @@ class ArchiveService:
             if total > _MAX_ARCHIVE_TOTAL_BYTES:
                 raise ValueError("归档解压总大小超过限制")
             if member.filename.startswith(f"{_FILES_DIR}/") and not member.is_dir():
-                cls._safe_archive_relative_path(member.filename)
+                key = normalize_name_key(
+                    cls._safe_archive_relative_path(member.filename).as_posix()
+                )
+                if key in seen:
+                    raise ValueError(f"归档成员路径重复: {member.filename}")
+                seen.add(key)
 
     @staticmethod
     def _safe_restore_target(dest_root: Path, relative: Path) -> Path:

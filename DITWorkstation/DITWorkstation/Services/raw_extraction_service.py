@@ -8,6 +8,7 @@ from DITWorkstation.App import config
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Services.checksum_service import ChecksumService
 from DITWorkstation.Utils import get_checksum_service, logger, normalize_name_key
+from DITWorkstation.Utils.common import reserve_copy_path
 
 
 class RawExtractionService:
@@ -149,8 +150,9 @@ class RawExtractionService:
                 )
                 continue
 
+            dest: Path | None = None
             try:
-                dest: Path | None = self._get_unique_dest(output, raw_path)
+                dest = self._get_unique_dest(output, raw_path)
 
                 # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
                 src_checksum = self.checksum_service.copy_file_with_checksum(
@@ -258,8 +260,9 @@ class RawExtractionService:
                 not_found += 1
                 continue
 
+            dest: Path | None = None
             try:
-                dest: Path | None = self._get_unique_dest(output, raw_path)
+                dest = self._get_unique_dest(output, raw_path)
 
                 # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
                 src_checksum = self.checksum_service.copy_file_with_checksum(
@@ -312,17 +315,7 @@ class RawExtractionService:
 
     def _get_unique_dest(self, output: Path, raw_path: Path) -> Path:
         """获取唯一的目标路径"""
-        dest = output / raw_path.name
-        if not dest.exists():
-            return dest
-
-        stem = dest.stem
-        suffix = dest.suffix
-        counter = 1
-        while dest.exists():
-            dest = output / f"{stem}_{counter}{suffix}"
-            counter += 1
-        return dest
+        return reserve_copy_path(output, raw_path.name)
 
     def _is_cancelled(self) -> bool:
         """线程安全检查取消状态"""

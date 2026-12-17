@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 import traceback
@@ -13,7 +14,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from DITWorkstation.App import config
 
@@ -81,7 +82,7 @@ def normalize_name_key(name: str) -> str:
       raw_extraction / find_overwrite_conflicts 现有的大小写不敏感
       语义保持一致）
     """
-    return unicodedata.normalize("NFC", name).lower()
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 #: 单个文件名片段的 UTF-8 字节上限。NTFS 为 255 个 UTF-16 单元，
@@ -102,6 +103,79 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+_DEVICE_NAME = re.compile(
+    r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE
+)
+
+
+def _reserved(name: str) -> bool:
+    return bool(_DEVICE_NAME.fullmatch(name.partition(".")[0].rstrip(" ")))
+
+
+def portable_relative_path(value: str) -> Path:
+    """读取两种分隔符的快照。拒绝会在另一平台改变含义的路径。"""
+    parts = value.replace("\\", "/").split("/")
+    if any(
+        part in ("", ".", "..")
+        or part.endswith((" ", "."))
+        or _ILLEGAL_FILENAME_CHARS.search(part)
+        or _reserved(part)
+        for part in parts
+    ):
+        raise ValueError(f"无效的跨平台相对路径: {value!r}")
+    return Path(*parts)
+
+
+def local_path(value: str) -> Path:
+    """避免把另一平台的绝对路径作为当前工作目录下的相对路径写入。"""
+    if (
+        not value.strip()
+        or (os.name != "nt" and (PureWindowsPath(value).drive or "\\" in value))
+        or (
+            os.name == "nt"
+            and PureWindowsPath(value).anchor
+            and not PureWindowsPath(value).is_absolute()
+        )
+    ):
+        raise ValueError(f"请重新选择本机路径: {value!r}")
+    return Path(value)
+
+
+def contained_path(root: Path, relative: str) -> Path:
+    candidate = root / portable_relative_path(relative)
+    if not candidate.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"路径越出指定目录: {relative}")
+    return candidate
+
+
+def stored_relative_path(value: str, source: str) -> str:
+    """迁移后旧卷可能离线。按来源路径的语法计算相对位置。"""
+    if PureWindowsPath(source).drive:
+        relative = PureWindowsPath(value).relative_to(PureWindowsPath(source))
+    elif source.startswith("/") and value.startswith("/"):
+        try:
+            relative = PurePosixPath(value).relative_to(PurePosixPath(source))
+        except ValueError:
+            relative = Path(value).resolve().relative_to(Path(source).resolve())
+    else:
+        relative = Path(value).resolve().relative_to(Path(source).resolve())
+    return relative.as_posix()
+
+
+def reserve_copy_path(directory: Path, name: str) -> Path:
+    """独占创建占位文件，避免另一个导入线程或进程抢占同名文件。"""
+    path = directory / name
+    candidate = path
+    index = 0
+    while True:
+        try:
+            candidate.touch(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            index += 1
+            candidate = directory / f"{path.stem}_{index}{path.suffix}"
 
 
 def sanitize_filename(filename: str) -> str:
@@ -132,17 +206,8 @@ def sanitize_filename(filename: str) -> str:
     if not name:
         return "_"
 
-    stem = name.split(".", 1)[0].upper()
-    reserved = {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-    if stem in reserved:
-        return f"_{name}"
+    if _reserved(name):
+        return _truncate_utf8(f"_{name}", _MAX_FILENAME_BYTES).rstrip(" .")
     return name
 
 
@@ -305,7 +370,7 @@ def normalize_path(file_path: str) -> str:
     - 使用 Path.resolve() 解析符号链接（macOS /var → /private/var）、相对路径、`..`
     - resolve 失败（文件已删除/权限问题）时回退到原始字符串，保证查询不抛异常
     - 所有入库（media_import_service）与按路径查询（database_service /
-      rename_service / raw_extraction_service）必须经过本函数，避免表示形式
+      raw_extraction_service）必须经过本函数，避免表示形式
       不一致导致匹配失败（典型表现：重命名后 DB 路径未更新、RAW 提取无法
       继承 JPG 的 log_id）
 
@@ -318,7 +383,11 @@ def normalize_path(file_path: str) -> str:
     if not file_path:
         return file_path
     try:
-        resolved = str(Path(file_path).resolve())
+        resolved = (
+            str(PureWindowsPath(file_path))
+            if os.name != "nt" and PureWindowsPath(file_path).drive
+            else str(Path(file_path).resolve())
+        )
     except (OSError, ValueError):
         # resolve 失败（如文件已不存在、符号链接断裂），回退到原始字符串
         resolved = file_path
@@ -681,6 +750,13 @@ def apply_saved_config():
             if key in _PATH_FIELDS and isinstance(value, str):
                 value = Path(value)
             setattr(config, key, value)
+    from DITWorkstation.App.feature_flags import get_usage_mode
+
+    config.usage_mode = get_usage_mode().value
+    if "rename" in config.auto_card_steps:
+        config.auto_card_steps = [s for s in config.auto_card_steps if s != "rename"]
+        if not config.auto_card_steps:
+            config.auto_card_automation_enabled = False
     return _settings_load_issue
 
 
@@ -955,9 +1031,10 @@ class Logger:
             formatter = logging.Formatter(
                 "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
             )
-            console_handler = logging.StreamHandler()
-            console_handler.setFormatter(formatter)
-            self.logger.addHandler(console_handler)
+            if sys.stderr is not None:
+                console_handler = logging.StreamHandler()
+                console_handler.setFormatter(formatter)
+                self.logger.addHandler(console_handler)
 
             self.set_log_dir(config.log_dir)
 

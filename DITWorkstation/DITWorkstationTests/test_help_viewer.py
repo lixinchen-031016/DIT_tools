@@ -21,8 +21,8 @@ def test_viewer_renders_manual_content():
     try:
         assert locate_manual() is not None
         text = dialog.browser.toPlainText()
-        # 手册应包含核心模块章节与新功能章节
-        assert "模块 3" in text
+        # 手册应覆盖核心功能与新模式结构
+        assert "普通版（个人版）" in text
         assert "数据备份" in text
         assert "KIOSK" in text
         assert "ASC MHL" in text

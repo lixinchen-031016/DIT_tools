@@ -12,6 +12,11 @@ from pathlib import Path
 
 from DITWorkstation.Models import ChecksumAlgorithm, OperationResult, OperationStatus
 from DITWorkstation.Utils import normalize_path
+from DITWorkstation.Utils.common import (
+    contained_path,
+    normalize_name_key,
+    stored_relative_path,
+)
 
 
 @dataclass
@@ -78,34 +83,29 @@ class AssetRelinkService:
         by_name_size: dict[tuple[str, int], list[Path]] = {}
         for path in files:
             by_name_size.setdefault(
-                (path.name.casefold(), path.stat().st_size), []
+                (normalize_name_key(path.name), path.stat().st_size), []
             ).append(path)
 
         preview = RelinkPreview(project_id=project_id, new_root=str(root))
-        # 素材路径入库时会经过 normalize_path；Windows 上测试或历史参数中的
-        # `/legacy` 是当前盘符根下的相对根，而直接构造 Path 后仍可能是无盘符
-        # 路径，无法与已规范化的 `C:\\legacy\\...` 做 relative_to 比较。
-        # 对 old_root 使用同一规则，确保两侧处于同一绝对路径语义空间。
-        old_root_path = Path(normalize_path(old_root)) if old_root else None
         for asset in missing_assets:
             self._raise_if_cancelled(cancel_check)
             candidates: list[Path] = []
             method = "unmatched"
-            if old_root_path and asset.file_path:
+            if old_root and asset.file_path:
                 try:
-                    relative = Path(asset.file_path).relative_to(old_root_path)
-                    relative_candidate = root / relative
+                    relative = stored_relative_path(asset.file_path, old_root)
+                    relative_candidate = contained_path(root, relative)
                     if (
                         relative_candidate.is_file()
                         and relative_candidate.stat().st_size == asset.file_size
                     ):
                         candidates = [relative_candidate]
                         method = "relative_path"
-                except ValueError:
+                except (OSError, ValueError):
                     pass
             if not candidates:
                 candidates = by_name_size.get(
-                    (asset.file_name.casefold(), asset.file_size), []
+                    (normalize_name_key(asset.file_name), asset.file_size), []
                 )
                 method = "name_and_size" if candidates else "unmatched"
             if verify_checksum and len(candidates) > 1 and asset.checksum_value:

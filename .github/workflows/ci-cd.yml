@@ -299,7 +299,7 @@ jobs:
             Write-Host "未配置 WINDOWS_SIGN_PFX，跳过签名"
             exit 0
           }
-          [System.Convert]::FromBase64String($env:PFX) | Set-Content -Encoding Byte dist/DITWorkstation.exe.pfx
+          [System.IO.File]::WriteAllBytes("dist/DITWorkstation.exe.pfx", [System.Convert]::FromBase64String($env:PFX))
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -First 1
           if (-not $signtool) { Write-Error "未找到 signtool.exe"; exit 1 }
           & $signtool.FullName sign /f dist/DITWorkstation.exe.pfx /p "$env:PFX_PWD" `

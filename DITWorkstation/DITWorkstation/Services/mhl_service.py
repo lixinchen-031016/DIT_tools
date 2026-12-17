@@ -23,6 +23,7 @@ from pathlib import Path
 
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Utils import logger
+from DITWorkstation.Utils.common import portable_relative_path
 
 TOOL_NAME = "DIT工作站"
 TOOL_VERSION = "1.0"
@@ -117,7 +118,7 @@ def generate_asc_mhl(
     for info in files:
         rel = info.get("relative") or Path(info["path"]).name
         entry = ET.SubElement(root, "hash")
-        ET.SubElement(entry, "path").text = Path(rel).as_posix()
+        ET.SubElement(entry, "path").text = portable_relative_path(str(rel)).as_posix()
         ET.SubElement(entry, "size").text = str(info.get("size", ""))
         mtime = info.get("last_modification_date")
         if mtime:
@@ -248,8 +249,9 @@ def verify_against_mhl(
                 }
             )
             continue
-        relative_path = Path(entry.path)
-        if relative_path.is_absolute() or ".." in relative_path.parts:
+        try:
+            relative_path = portable_relative_path(entry.path)
+        except ValueError:
             result.skipped += 1
             result.details.append(
                 {

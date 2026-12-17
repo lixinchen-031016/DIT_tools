@@ -35,6 +35,7 @@ class TestCameraIdentity(unittest.TestCase):
         _make_jpeg_with_exif(p, "NIKON CORPORATION", "NIKON Z 8")
         info = identify_camera(p)
         self.assertIsNotNone(info)
+        assert info is not None
         self.assertEqual(info["make"], "Nikon")
         self.assertEqual(info["model"], "NIKON Z 8")
 
@@ -42,6 +43,7 @@ class TestCameraIdentity(unittest.TestCase):
         p = self.root / "IMG_0001.JPG"
         _make_jpeg_with_exif(p, "Canon", "Canon EOS R5")
         info = identify_camera(p)
+        assert info is not None
         self.assertEqual(info["make"], "Canon")
         self.assertEqual(info["model"], "Canon EOS R5")
 
@@ -63,6 +65,7 @@ class TestCameraIdentity(unittest.TestCase):
         _make_jpeg_with_exif(dcim / "DSC_0001.JPG", "SONY", "ILCE-7M4")
         info = identify_camera_for_card(self.root)
         self.assertIsNotNone(info)
+        assert info is not None
         self.assertEqual(info["make"], "Sony")
         self.assertEqual(info["model"], "ILCE-7M4")
 

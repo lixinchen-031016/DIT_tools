@@ -23,6 +23,7 @@ from DITWorkstation.Utils import (
     now_local,
     scan_files,
 )
+from DITWorkstation.Utils.common import reserve_copy_path
 
 
 class MediaImportService:
@@ -506,16 +507,7 @@ class MediaImportService:
         with self._copy_lock:
             # 锁内完成选名，避免并发导入同目录时唯一命名竞态
             workspace.mkdir(parents=True, exist_ok=True)
-            dest = workspace / source_path.name
-            if dest.exists():
-                stem = dest.stem
-                suffix = dest.suffix
-                counter = 1
-                while dest.exists():
-                    dest = workspace / f"{stem}_{counter}{suffix}"
-                    counter += 1
-            # 占位：把名字保留到锁内，防止并发线程选到同一目标后互相覆盖
-            dest.touch()
+            dest = reserve_copy_path(workspace, source_path.name)
         try:
             shutil.copy2(str(source_path), str(dest))
             # Windows：copy2 会连同源文件的只读属性一起复制，存储卡/相机

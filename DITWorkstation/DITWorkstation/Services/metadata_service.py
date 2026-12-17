@@ -1,6 +1,6 @@
 """元数据读取服务
 
-从 rename_service.py 拆离的 MetadataService，负责读取图片/RAW/视频元数据。
+MetadataService 负责读取图片、RAW 与视频元数据。
 与 RenameService 零耦合，独立演进。
 """
 

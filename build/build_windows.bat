@@ -13,7 +13,8 @@ REM
 REM 产物：
 REM   dist\DITWorkstation.exe（单文件模式 onefile）
 
-setlocal enabledelayedexpansion
+chcp 65001 >nul
+setlocal DisableDelayedExpansion
 
 cd /d "%~dp0\.."
 
@@ -55,10 +56,16 @@ if not exist "%MEDIAINFO_DLL%" (
 echo MediaInfo.dll: %MEDIAINFO_DLL%
 
 echo === [2/5] 创建/复用 venv ===
-if not exist ".venv" (
+if exist ".venv" if not exist ".venv\Scripts\python.exe" (
+    echo 错误：检测到其他平台或损坏的 .venv，请删除后重试
+    exit /b 1
+)
+if not exist ".venv\Scripts\python.exe" (
     %PYTHON% -m venv .venv
+    if errorlevel 1 exit /b 1
 )
 call .venv\Scripts\activate.bat
+if errorlevel 1 exit /b 1
 
 echo === [3/5] 安装依赖 ===
 python -m pip install --upgrade pip >nul

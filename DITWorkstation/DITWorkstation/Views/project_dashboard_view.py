@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from DITWorkstation.App.feature_flags import is_enabled
+from DITWorkstation.App.feature_flags import is_enabled, is_personal_mode
 from DITWorkstation.App.navigation import get_nav_index
 from DITWorkstation.App.session_context import (
     get_current_workspace_id,
@@ -78,6 +78,7 @@ class _StatCard(QFrame):
         self.setGraphicsEffect(shadow)
 
         layout = QVBoxLayout(self)
+        self._root_layout = layout
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(6)
 
@@ -118,6 +119,7 @@ class ProjectDashboardView(RefreshOnShowView):
 
     # 归档/恢复进度信号：(current, total, message)
     _archive_progress = Signal(int, int, str)
+    task_running_changed = Signal(bool)
 
     def __init__(self):
         super().__init__()
@@ -140,6 +142,7 @@ class ProjectDashboardView(RefreshOnShowView):
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
+        self._root_layout = layout
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
@@ -179,10 +182,11 @@ class ProjectDashboardView(RefreshOnShowView):
         self.card_logs = _StatCard("拍摄日志数")
         self.card_size = _StatCard("素材总大小")
 
-        cards_layout.addWidget(self.card_assets, 0, 0)
-        cards_layout.addWidget(self.card_backups, 0, 1)
-        cards_layout.addWidget(self.card_logs, 1, 0)
-        cards_layout.addWidget(self.card_size, 1, 1)
+        for column, card in enumerate(
+            (self.card_assets, self.card_backups, self.card_logs, self.card_size)
+        ):
+            cards_layout.addWidget(card, 0, column)
+            cards_layout.setColumnStretch(column, 1)
         layout.addLayout(cards_layout)
 
         # SOP 下一步引导
@@ -245,8 +249,6 @@ class ProjectDashboardView(RefreshOnShowView):
         )
         layout.addWidget(self.manage_label)
 
-        manage_layout = QHBoxLayout()
-        manage_layout.setSpacing(8)
         self.btn_archive = QPushButton("归档当前项目…")
         self.btn_archive.setToolTip(
             "把当前项目（信息 + 日志 + 素材元数据，可选素材文件）打包为 zip"
@@ -289,9 +291,9 @@ class ProjectDashboardView(RefreshOnShowView):
                 QPushButton:hover {{ background-color: {COLOR.BORDER_LIGHT}; }}
                 QPushButton:disabled {{ color: {COLOR.DISABLED}; }}
             """)
-        manage_layout.addWidget(btn)
-        manage_layout.addStretch()
-        layout.addLayout(manage_layout)
+            # 项目操作统一从专业版「项目」菜单进入，首页不再展示这组按钮。
+            btn.hide()
+        self.manage_label.hide()
 
         # 任务进度（归档/恢复时显示）
         self.task_progress = QProgressBar()
@@ -318,34 +320,42 @@ class ProjectDashboardView(RefreshOnShowView):
         )
         layout.addWidget(self.recent_ops_label)
 
+        self.home_library_view = None
+
         layout.addStretch()
 
         self._apply_usage_mode_visibility()
 
     def _apply_usage_mode_visibility(self):
-        """按功能模式隐藏团队向组件。
+        self.apply_usage_mode()
 
-        控件对象始终创建（保证 _refresh 等逻辑引用安全），仅设置不可见；
-        数据表与服务层不受影响，切回团队模式后功能完整恢复。
-        """
-        if not is_enabled("shooting_log"):
-            # 拍摄日志统计卡与日志快捷按钮
-            self.card_logs.setVisible(False)
-            self.btn_log.setVisible(False)
-        if not is_enabled("report"):
-            # 报告快捷按钮
-            self.btn_report.setVisible(False)
-        if not is_enabled("archive_restore"):
-            self.manage_label.setVisible(False)
-            self.btn_archive.setVisible(False)
-            self.btn_restore.setVisible(False)
-        if not is_enabled("project_templates"):
-            self.btn_template.setVisible(False)
-            self.btn_save_template.setVisible(False)
-        if not is_enabled("audit_panel"):
-            # 最近操作审计面板
-            self.recent_label.setVisible(False)
-            self.recent_ops_label.setVisible(False)
+    def apply_usage_mode(self):
+        personal = is_personal_mode()
+        self.card_logs.setVisible(not personal)
+        self.btn_log.setVisible(not personal)
+        self.btn_report.setVisible(not personal)
+        self.manage_label.hide()
+        for button in (
+            self.btn_archive,
+            self.btn_restore,
+            self.btn_template,
+            self.btn_save_template,
+        ):
+            button.hide()
+        self.recent_label.setVisible(not personal)
+        self.recent_ops_label.setVisible(not personal)
+        if personal:
+            if self.home_library_view is None:
+                from DITWorkstation.Views.library_view import LibraryView
+
+                self.home_library_view = LibraryView()
+                self._root_layout.insertWidget(
+                    self._root_layout.count() - 1, self.home_library_view, 2
+                )
+                self.home_library_view.selector.setVisible(False)
+            self.home_library_view.show()
+        elif self.home_library_view is not None:
+            self.home_library_view.hide()
 
     @safe_slot("打开场记失败")
     def _open_shooting_log(self):
@@ -759,6 +769,7 @@ class ProjectDashboardView(RefreshOnShowView):
         elif self._sop_hint_before_task is not None:
             self.sop_hint.setText(self._sop_hint_before_task)
             self._sop_hint_before_task = None
+        self.task_running_changed.emit(running)
         self.btn_archive.setEnabled(not running)
         self.btn_restore.setEnabled(not running)
         self.task_progress.setVisible(running)

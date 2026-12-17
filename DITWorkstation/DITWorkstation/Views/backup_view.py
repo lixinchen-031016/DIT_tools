@@ -359,17 +359,6 @@ class BackupView(RefreshOnShowView):
         template_row.addStretch()
         config_layout.addLayout(template_row)
 
-        # 个人模式：隐藏备份方案模板控件（模板可能包含多目标配置，
-        # 与个人模式单目标语义冲突）。对象仍创建，仅不可见。
-        if not is_enabled("backup_templates"):
-            for widget in (
-                self.template_label,
-                self.template_combo,
-                self.save_template_btn,
-                self.delete_template_btn,
-            ):
-                widget.setVisible(False)
-
         # 配置选项（内联，不再单独 GroupBox）
         config_row = QHBoxLayout()
         config_row.addWidget(QLabel("校验和:"))
@@ -432,11 +421,6 @@ class BackupView(RefreshOnShowView):
         btn_layout.addWidget(self.mhl_verify_btn)
         btn_layout.addStretch()
         config_layout.addLayout(btn_layout)
-
-        # 个人模式：隐藏 MHL 导出按钮（基础校验仍保留）；
-        # 多目标限制在 _add_target / _rebuild_target_rows 中生效
-        if not is_enabled("mhl_export"):
-            self.mhl_btn.setVisible(False)
 
         config_layout.addStretch()
         return config_widget
@@ -764,15 +748,6 @@ class BackupView(RefreshOnShowView):
                 self._log(f"扫描失败: {e}")
 
     def _add_target(self):
-        # 个人模式：仅允许单目标备份（保留添加第一个目标的能力，
-        # 已存在一个目标后禁止继续添加，数据库历史记录不受影响）
-        if not is_enabled("multi_target_backup") and len(self._target_paths) >= 1:
-            QMessageBox.information(
-                self,
-                "提示",
-                "个人模式仅支持单目标备份。\n如需更换目标，请先移除现有目标再添加。",
-            )
-            return
         path = self._pick_directory("选择备份目标路径", category="backup_target")
         if path:
             self._target_paths.append(path)
@@ -804,11 +779,6 @@ class BackupView(RefreshOnShowView):
         has_targets = len(self._target_paths) > 0
         self.target_scroll.setVisible(has_targets)
         self.target_empty_label.setVisible(not has_targets)
-
-        # 个人模式单目标限制：已有一个目标后禁用「添加目标」（双重保护，
-        # 与 _add_target 内的拦截共同保证 UI 状态直观一致）
-        if not is_enabled("multi_target_backup"):
-            self.add_target_btn.setEnabled(not has_targets)
 
         for i, path in enumerate(self._target_paths):
             row = QWidget()

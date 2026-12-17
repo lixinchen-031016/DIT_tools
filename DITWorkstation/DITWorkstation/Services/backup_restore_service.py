@@ -9,27 +9,13 @@ DIT 片场常见收尾动作：把已备份到存储盘上的素材按校验和/
 - 全程迭代处理，不把全部素材加载进内存。
 """
 
+import os
 import shutil
 from pathlib import Path
 
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Utils import get_checksum_service, logger
-
-
-def _safe_relative(rel: str) -> str | None:
-    """规范化快照相对路径，防止 .. 逃逸目标目录。
-
-    返回 None 表示路径包含越界段（拒绝写入）。
-    """
-    raw = str(rel).replace(chr(92), "/")
-    parts = []
-    for seg in raw.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            return None
-        parts.append(seg)
-    return "/".join(parts)
+from DITWorkstation.Utils.common import contained_path, local_path
 
 
 class BackupRestoreService:
@@ -69,10 +55,10 @@ class BackupRestoreService:
             {"restored", "skipped", "verification_failed", "missing", "conflicts",
              "errors": [str], "cancelled": bool}
         """
-        dest_root = Path(destination)
         try:
+            dest_root = local_path(destination)
             dest_root.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return {
                 "restored": 0,
                 "skipped": 0,
@@ -123,19 +109,9 @@ class BackupRestoreService:
                 if src is None or not Path(src).is_file():
                     stats["missing"] += 1
                     continue
-                # 目标路径：保留备份卷内的相对结构（相对于备份源根）
-                rel = self._backup_relative(asset, loc, loc_meta)
-                if rel is None:
-                    rel = asset.file_name
-                safe_rel = _safe_relative(rel)
-                if safe_rel is None:
-                    stats["errors"].append(
-                        f"{asset.file_name}: 快照相对路径包含越界段，已拒绝写入"
-                    )
-                    continue
-                dest_file = dest_root / safe_rel
-
                 try:
+                    rel = Path(src).relative_to(local_path(loc)).as_posix()
+                    dest_file = contained_path(dest_root, rel)
                     ok, reason = self._restore_one(
                         asset, Path(src), dest_file, verify=verify
                     )
@@ -180,42 +156,12 @@ class BackupRestoreService:
     def _locate_backup_file(self, asset, loc: str, loc_meta: dict) -> str | None:
         """找到素材在备份位置的文件路径（优先快照/源根推导，其次有限搜索）。"""
         entry = loc_meta.get(loc, {})
-        rel = entry.get("snapshots", {}).get(asset.file_path)
-        if rel:
-            safe = _safe_relative(rel)
-            if safe is None:
-                return None
-            return str(Path(loc) / safe)
-        src_root = entry.get("source_path")
-        if src_root:
-            try:
-                root = Path(src_root).resolve()
-                rel = Path(asset.file_path).relative_to(root)
-                return str(Path(loc) / rel)
-            except (ValueError, OSError):
-                pass
-        try:
-            candidates = list(Path(loc).glob(Path(asset.file_name).name))
-            if not candidates:
-                candidates = list(Path(loc).glob(f"*/{Path(asset.file_name).name}"))
-            if candidates:
-                return str(candidates[0])
-        except OSError:
-            pass
-        return None
-
-    def _backup_relative(self, asset, loc: str, loc_meta: dict) -> str | None:
-        entry = loc_meta.get(loc, {})
-        rel = entry.get("snapshots", {}).get(asset.file_path)
-        if rel:
-            return rel
-        src_root = entry.get("source_path")
-        if src_root:
-            try:
-                return str(Path(asset.file_path).relative_to(Path(src_root).resolve()))
-            except (ValueError, OSError):
-                return None
-        return None
+        return self.backup_service._backup_dest_for_asset(
+            asset,
+            loc,
+            {loc: entry.get("source_path")},
+            {loc: entry.get("snapshots", {})},
+        )
 
     def _restore_one(
         self, asset, src: Path, dest: Path, verify: bool
@@ -230,7 +176,7 @@ class BackupRestoreService:
                     algo = ChecksumAlgorithm(asset.checksum_algorithm)
                 except ValueError:
                     algo = ChecksumAlgorithm.XXHASH64
-                existing_hash = self.checksum_service.compute_file_checksum(
+                existing_hash = self.checksum_service.compute_file_checksum_fresh(
                     str(dest), algo
                 ).hash_value
                 if existing_hash == asset.checksum_value:
@@ -239,19 +185,32 @@ class BackupRestoreService:
             return False, "conflict"
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(src), str(dest))
-
-        if verify and asset.checksum_value:
+        # 独占创建，避免并发恢复覆盖已有文件。校验后再复制时间戳。
+        with src.open("rb") as source:
             try:
-                algo = ChecksumAlgorithm(asset.checksum_algorithm)
-            except ValueError:
-                algo = ChecksumAlgorithm.XXHASH64
-            copied_hash = self.checksum_service.compute_file_checksum(
-                str(dest), algo
-            ).hash_value
-            if copied_hash != asset.checksum_value:
-                dest.unlink(missing_ok=True)
-                return False, "verify_failed"
+                output = dest.open("xb")
+            except FileExistsError:
+                return False, "conflict"
+            complete = False
+            try:
+                with output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                if verify and asset.checksum_value:
+                    try:
+                        algo = ChecksumAlgorithm(asset.checksum_algorithm)
+                    except ValueError:
+                        algo = ChecksumAlgorithm.XXHASH64
+                    if not self.checksum_service.verify_file(
+                        str(dest), asset.checksum_value, algo
+                    ):
+                        return False, "verify_failed"
+                # 不继承存储卡只读属性。
+                info = src.stat()
+                os.utime(dest, ns=(info.st_atime_ns, info.st_mtime_ns))
+                complete = True
+            finally:
+                if not complete:
+                    dest.unlink(missing_ok=True)
         return True, "restored"
 
     def _record_restore(self, project_id: str, file_name: str, dest_path: str) -> None:

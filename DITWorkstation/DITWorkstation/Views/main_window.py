@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -28,8 +28,8 @@ from DITWorkstation.App import config
 from DITWorkstation.App.feature_flags import (
     get_active_nav_items,
     is_enabled,
-    is_minimal_mode,
     is_nav_enabled,
+    is_personal_mode,
 )
 
 # 导航配置（NAV_ITEMS / NAV_GROUPS / get_nav_index）已抽离到 App/navigation.py
@@ -69,8 +69,6 @@ _NAV_ICON_BY_KEY = {
     "import": QStyle.StandardPixmap.SP_DirOpenIcon,
     "backup": QStyle.StandardPixmap.SP_DriveHDIcon,
     "raw": QStyle.StandardPixmap.SP_FileIcon,
-    "photo_adjust": QStyle.StandardPixmap.SP_FileDialogDetailedView,
-    "rename": QStyle.StandardPixmap.SP_DialogResetButton,
     "library": QStyle.StandardPixmap.SP_FileDialogContentsView,
 }
 
@@ -102,18 +100,6 @@ def _new_raw_view():
     return RawExtractionView()
 
 
-def _new_photo_adjust_view():
-    from DITWorkstation.Views.photo_adjust_view import PhotoAdjustView
-
-    return PhotoAdjustView()
-
-
-def _new_rename_view():
-    from DITWorkstation.Views.rename_view import RenameView
-
-    return RenameView()
-
-
 def _new_library_view():
     from DITWorkstation.Views.library_view import LibraryView
 
@@ -125,8 +111,6 @@ _VIEW_FACTORIES = {
     "import": _new_import_view,
     "backup": _new_backup_view,
     "raw": _new_raw_view,
-    "photo_adjust": _new_photo_adjust_view,
-    "rename": _new_rename_view,
     "library": _new_library_view,
 }
 _VIEW_ATTR_BY_KEY = {
@@ -134,8 +118,6 @@ _VIEW_ATTR_BY_KEY = {
     "import": "import_view",
     "backup": "backup_view",
     "raw": "raw_view",
-    "photo_adjust": "photo_adjust_view",
-    "rename": "rename_view",
     "library": "library_view",
 }
 _VIEW_KEY_BY_ATTR = {attr: key for key, attr in _VIEW_ATTR_BY_KEY.items()}
@@ -200,6 +182,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        self.content_layout = layout
         self._build_navigation()
         self._build_view_stack()
         layout.addWidget(self.nav_list)
@@ -214,60 +197,43 @@ class MainWindow(QMainWindow):
         self._build_background_services()
 
     def _build_navigation(self):
-        """创建左侧导航列表：分组标题行 + 导航项（§4.1）。
-
-        - 按 NAV_GROUPS 在组与组之间插入不可选中的分组标题行
-          （Qt.NoItemFlags、12px 次要色）；未登记分组的 key 直接渲染。
-        - 维护 self._row_to_stack_index / self._stack_index_to_row 映射：
-          列表控件行号（含标题行）↔ 视图栈索引（= get_nav_index 语义）。
-          所有 setCurrentRow 调用方一律经由映射转换，行为与改造前一致。
-        """
-        # 左侧导航栏（顺序由「当前激活导航列表」决定：
-        # 团队 7 项 / 个人 6 项 / 极简 1 项）
-        self.active_nav_items = get_active_nav_items()
         self.nav_list = QListWidget()
+        self.nav_list.setObjectName("navigation")
         self.nav_list.setFixedWidth(NAV_WIDTH_EXPANDED)
         self.nav_list.setIconSize(QSize(20, 20))
         self.nav_list.setSpacing(2)
+        self._populate_navigation()
+        self.nav_list.currentRowChanged.connect(self._on_nav_changed)
 
-        self._row_to_stack_index: dict[int, int] = {}
-        self._stack_index_to_row: dict[int, int] = {}
-        self._header_rows: list[int] = []
-
-        current_group: str | None = None
-        for stack_index, (key, text, tooltip) in enumerate(self.active_nav_items):
-            # 组名变化时插入分组标题行（§4.1）
+    def _populate_navigation(self):
+        self.active_nav_items = get_active_nav_items()
+        self.nav_list.clear()
+        self._row_to_stack_index = {}
+        self._stack_index_to_row = {}
+        self._header_rows = []
+        current_group = None
+        for stack_index, (key, label, tooltip) in enumerate(self.active_nav_items):
             group = next((name for name, keys in NAV_GROUPS.items() if key in keys), "")
             if group and group != current_group:
                 header = QListWidgetItem(group)
-                # 不可选中、不可聚焦：点击无效果，currentRow 不会落在标题行
                 header.setFlags(Qt.ItemFlag.NoItemFlags)
-                header_font = QFont()
-                header_font.setPixelSize(FONT_SIZE.SM)
-                header.setFont(header_font)
-                header.setForeground(QColor(COLOR.TEXT_SECONDARY))
-                header.setSizeHint(QSize(NAV_WIDTH_EXPANDED, 36))
                 self._header_rows.append(self.nav_list.count())
+                header.setSizeHint(QSize(NAV_WIDTH_EXPANDED, 32))
                 self.nav_list.addItem(header)
             current_group = group
-
-            item = QListWidgetItem(text)
+            item = QListWidgetItem(label)
             item.setIcon(
                 self.style().standardIcon(
                     _NAV_ICON_BY_KEY.get(key, QStyle.StandardPixmap.SP_FileIcon)
                 )
             )
             item.setToolTip(tooltip)
-            item.setSizeHint(QSize(NAV_WIDTH_EXPANDED - 24, 40))
-            item.setForeground(QColor(COLOR.SIDEBAR_TEXT))
+            item.setSizeHint(QSize(NAV_WIDTH_EXPANDED - 24, 44))
             row = self.nav_list.count()
             self._row_to_stack_index[row] = stack_index
             self._stack_index_to_row[stack_index] = row
             self.nav_list.addItem(item)
-
-        # 默认选中第一个可选中的导航行（栈索引 0 对应的行）
-        self.nav_list.setCurrentRow(self._stack_index_to_row.get(0, 0))
-        self.nav_list.currentRowChanged.connect(self._on_nav_changed)
+        self._set_nav_collapsed(self._nav_collapsed)
 
     def _build_context_bar(self):
         """创建顶部上下文条（§4.1）：折叠开关 + 工作区/项目 + 任务中心/命令面板。
@@ -339,6 +305,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.view_by_key: dict[str, QWidget] = {}
         self._view_placeholders: dict[str, QWidget] = {}
+        self._containers: dict[str, QWidget] = {}
         for key in self._active_view_keys:
             placeholder = QWidget()
             self.stack.addWidget(placeholder)
@@ -360,7 +327,15 @@ class MainWindow(QMainWindow):
         view = factory()
         container = self._wrap_scrollable(view)
         self.view_by_key[key] = view
+        self._containers[key] = container
         setattr(self, _VIEW_ATTR_BY_KEY[key], view)
+        if key == "dashboard":
+            view.task_running_changed.connect(
+                lambda running: [
+                    action.setEnabled(not running)
+                    for action in self.project_menu_actions.values()
+                ]
+            )
 
         placeholder = self._view_placeholders.pop(key, None)
         if placeholder is not None:
@@ -384,9 +359,8 @@ class MainWindow(QMainWindow):
             shortcut.activated.connect(callback)
 
         add_shortcut("Ctrl+I", self._focus_import)
-        # Ctrl+F / Ctrl+B 仅目标页在当前模式激活时注册，避免访问未实例化视图
-        if is_nav_enabled("library"):
-            add_shortcut("Ctrl+F", self._focus_library)
+        # Ctrl+F 按当前模式聚焦素材库检索或首页检索
+        add_shortcut("Ctrl+F", self._focus_search)
         if is_nav_enabled("backup"):
             add_shortcut("Ctrl+B", self._focus_backup)
         # Ctrl+L 打开素材库的「场记」标签页（仅团队模式）
@@ -399,6 +373,15 @@ class MainWindow(QMainWindow):
         add_shortcut("F5", self._refresh_current_view)
         add_shortcut("Ctrl+K", self._show_command_palette)
         add_shortcut("Esc", self._cancel_running_workers)
+
+    def _refresh_shortcuts(self):
+        """重建依赖当前模式和导航项数量的快捷键。"""
+        for shortcut in self.findChildren(
+            QShortcut, options=Qt.FindChildOption.FindDirectChildrenOnly
+        ):
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        self._build_shortcuts()
 
     def _build_status_bar(self, bus):
         """创建状态栏并绑定会话上下文事件。"""
@@ -445,7 +428,7 @@ class MainWindow(QMainWindow):
         # 这里只依赖数据库服务，不依赖备份视图实例；极简模式无备份能力时跳过。
         self.card_automation_service = None
         self.card_batch_queue = None
-        if is_enabled("card_automation") and "backup" in self._active_view_keys:
+        if is_enabled("card_automation"):
             from DITWorkstation.Services.card_automation_service import (
                 CardAutomationService,
             )
@@ -465,6 +448,26 @@ class MainWindow(QMainWindow):
         """创建菜单栏 — 提供帮助入口与新手向导重启"""
         menubar = self.menuBar()
 
+        # 项目管理操作保留在专业版菜单中，避免启动首页堆叠过多按钮。
+        project_menu = menubar.addMenu("项目(&P)")
+        self.project_menu_actions = {}
+        project_dashboard_actions = (
+            ("new_from_template", "从模板新建项目…", "_create_from_template"),
+            ("archive", "归档当前项目…", "_archive_project"),
+            ("restore", "恢复项目…", "_restore_project"),
+            ("save_template", "保存当前项目为模板…", "_save_as_template"),
+        )
+        for key, label, method_name in project_dashboard_actions:
+            action = project_menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, name=method_name: self._run_dashboard_action(
+                    name
+                )
+            )
+            self.project_menu_actions[key] = action
+        self.project_menu = project_menu
+        project_menu.menuAction().setVisible(not is_personal_mode())
+
         # 设置菜单
         settings_menu = menubar.addMenu("设置(&S)")
         settings_action = settings_menu.addAction("设置…")
@@ -476,7 +479,8 @@ class MainWindow(QMainWindow):
         recycle_action.setToolTip("查看并恢复保留期内删除的项目和素材记录")
         recycle_action.triggered.connect(self._show_recycle_bin)
         # 极简模式仅保留媒体导入，回收站属于管理类入口，一并隐藏
-        recycle_action.setVisible(not is_minimal_mode())
+        self.recycle_action = recycle_action
+        recycle_action.setVisible(not is_personal_mode())
 
         log_viewer_action = settings_menu.addAction("日志查看器…")
         log_viewer_action.setToolTip("在应用内查看日志文件内容")
@@ -488,11 +492,13 @@ class MainWindow(QMainWindow):
         task_history_action = settings_menu.addAction("任务中心…")
         task_history_action.setToolTip("查看后台任务历史、错误摘要和可恢复任务")
         task_history_action.triggered.connect(self._show_task_center)
+        self.task_history_action = task_history_action
         task_history_action.setVisible(is_enabled("task_history"))
 
         kiosk_action = settings_menu.addAction("KIOSK 跟机模式…")
         kiosk_action.setToolTip("进入插卡即自动备份的全屏跟机界面，适合交给跟机员操作")
         kiosk_action.triggered.connect(self._enter_kiosk_mode)
+        self.kiosk_action = kiosk_action
         kiosk_action.setVisible(is_enabled("kiosk_mode"))
 
         # 帮助菜单
@@ -513,6 +519,7 @@ class MainWindow(QMainWindow):
         sop_action.setToolTip("查看完整的标准操作流程说明")
         sop_action.triggered.connect(self._show_sop_guide)
         # 个人模式隐藏 SOP 团队引导（其文案包含日志/报告等团队流程）
+        self.sop_action = sop_action
         sop_action.setVisible(is_enabled("sop_guide"))
 
         shortcuts_action = help_menu.addAction("快捷键大全...")
@@ -523,6 +530,13 @@ class MainWindow(QMainWindow):
 
         about_action = help_menu.addAction("关于 DIT 工作站")
         about_action.triggered.connect(self._show_about)
+
+    def _run_dashboard_action(self, method_name: str):
+        """按需创建首页，再调用首页原有项目管理操作。"""
+        dashboard = self._ensure_view("dashboard")
+        callback = getattr(dashboard, method_name, None)
+        if callable(callback):
+            callback()
 
     def _restart_wizard(self):
         """重新启动新手向导，允许用户回顾 SOP 并创建新的工作区/项目"""
@@ -584,7 +598,7 @@ class MainWindow(QMainWindow):
             "<p>专业摄影数据管理应用</p>"
             "<p>支持媒体导入、多目标校验备份（ASC MHL v2 交接清单、断点续传、"
             "源卡复读校验）、存储卡自动化与擦除保护、KIOSK 跟机模式、"
-            "JPG 筛选 RAW 提取、批量重命名、场记、素材库与报告生成。</p>",
+            "JPG 筛选 RAW 提取、场记、素材库与报告生成。</p>",
         )
 
     def _show_settings(self):
@@ -592,7 +606,81 @@ class MainWindow(QMainWindow):
         from DITWorkstation.Views.Widgets.settings_dialog import SettingsDialog
 
         dialog = SettingsDialog(self)
+        dialog.usage_mode_changed.connect(self._apply_usage_mode)
         dialog.exec()
+
+    def _focus_home_search(self):
+        dashboard = self.view_by_key.get("dashboard")
+        search = getattr(dashboard, "keyword_edit", None)
+        if search is None:
+            library = getattr(dashboard, "home_library_view", None)
+            search = getattr(library, "keyword_edit", None)
+        if search is not None:
+            search.setFocus()
+
+    def _focus_search(self):
+        self._navigate_to("dashboard")
+        if is_nav_enabled("library"):
+            self._focus_library()
+        else:
+            self._focus_home_search()
+
+    def _apply_usage_mode(self):
+        """即时切换可见入口，复用已打开视图、当前项目和后台任务。"""
+        selected_key = self.active_nav_items[self.stack.currentIndex()][0]
+        if not is_nav_enabled(selected_key):
+            selected_key = "dashboard"
+        old_stack = self.stack
+        old_nav = self.nav_list
+        self.content_layout.removeWidget(old_nav)
+        self.content_layout.removeWidget(old_stack)
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("navigation")
+        self.nav_list.setFixedWidth(NAV_WIDTH_EXPANDED)
+        self.nav_list.setIconSize(QSize(20, 20))
+        self.nav_list.setSpacing(2)
+        self._populate_navigation()
+        self.nav_list.currentRowChanged.connect(self._on_nav_changed)
+        active_keys = [key for key, _, _ in self.active_nav_items]
+        self._active_view_keys = tuple(
+            key for key in active_keys if key in _VIEW_FACTORIES
+        )
+        self.stack = QStackedWidget()
+        for key in self._active_view_keys:
+            container = self._containers.get(key)
+            if container is None:
+                placeholder = QWidget()
+                self._view_placeholders[key] = placeholder
+                self.stack.addWidget(placeholder)
+            else:
+                self.stack.addWidget(container)
+        # QStackedWidget reparents added pages. Detach every old page first so
+        # deleting the previous stack cannot destroy cached, currently hidden
+        # views (or placeholders) that may be reused after switching back.
+        while old_stack.count():
+            widget = old_stack.widget(0)
+            if widget is None:
+                break
+            old_stack.removeWidget(widget)
+            widget.hide()
+            widget.setParent(self)
+        self.content_layout.addWidget(self.nav_list)
+        self.content_layout.addWidget(self.stack, 1)
+        old_nav.deleteLater()
+        old_stack.deleteLater()
+        self._ensure_view(selected_key)
+        self._navigate_to(selected_key)
+        self._refresh_shortcuts()
+        self.context_task_btn.setVisible(is_enabled("task_history"))
+        self.project_menu.menuAction().setVisible(not is_personal_mode())
+        self.recycle_action.setVisible(not is_personal_mode())
+        self.task_history_action.setVisible(is_enabled("task_history"))
+        self.kiosk_action.setVisible(is_enabled("kiosk_mode"))
+        self.sop_action.setVisible(is_enabled("sop_guide"))
+        if hasattr(self, "dashboard_view") and self.dashboard_view is not None:
+            self.dashboard_view.apply_usage_mode()
+        if hasattr(self, "import_view") and self.import_view is not None:
+            self.import_view.apply_usage_mode()
 
     def _show_recycle_bin(self):
         """打开数据库回收站；恢复操作完成后会广播数据刷新事件。"""
@@ -773,7 +861,7 @@ class MainWindow(QMainWindow):
     def _running_workers(self):
         """收集所有已创建视图中仍在运行的后台 worker。
 
-        用于关闭窗口前判断是否有未完成的长耗时操作（备份/导入/RAW提取/重命名/报告/批量EXIF），
+        用于关闭窗口前判断是否有未完成的长耗时操作（备份/导入/RAW提取/报告/批量EXIF），
         避免强杀 QThread 导致 DB 写半截或文件拷贝残留。
         只遍历已实例化的视图：未访问过的页面不会有正在运行的任务。
         """
@@ -783,8 +871,6 @@ class MainWindow(QMainWindow):
             "backup": ("task_vm", "_post_backup_vm"),
             "import": ("task_vm",),
             "raw": ("task_vm", "_auto_import_vm", "_match_scan_vm"),
-            "photo_adjust": ("task_vm", "_auto_vm"),
-            "rename": ("task_vm", "_preview_vm"),
             "dashboard": ("task_vm",),
             "library": ("_page_vm", "_export_vm"),
         }
@@ -911,8 +997,6 @@ class MainWindow(QMainWindow):
             ("backup", "数据备份"),
             ("import", "媒体导入"),
             ("raw", "RAW提取"),
-            ("photo_adjust", "照片微调与 JPG 导出"),
-            ("rename", "文件重命名"),
             ("library", "批量EXIF读取"),
         ):
             view = self.view_by_key.get(key)
@@ -998,11 +1082,6 @@ class MainWindow(QMainWindow):
                 "output_folder": getattr(config, "auto_card_raw_output_dir", "")
             }
             if steps and "raw_extract" in steps
-            else None,
-            rename_config={"rule": {"pattern": config.auto_card_rename_pattern}}
-            if steps
-            and "rename" in steps
-            and getattr(config, "auto_card_rename_pattern", "")
             else None,
             report_path=getattr(config, "auto_card_report_path", "") or None,
             inject_progress=True,
@@ -1204,8 +1283,6 @@ class MainWindow(QMainWindow):
         - persist=True 时写入 QSettings（用户手动切换才持久化；
           窗口过窄触发的自动折叠为临时状态，不写配置）。
         """
-        if collapsed == self._nav_collapsed and persist is False:
-            return
         self._nav_collapsed = collapsed
         self.nav_list.setFixedWidth(
             NAV_WIDTH_COLLAPSED if collapsed else NAV_WIDTH_EXPANDED
@@ -1253,26 +1330,27 @@ class MainWindow(QMainWindow):
             QMainWindow {{
                 background-color: {COLOR.BG_APP};
             }}
-            QListWidget {{
+            QListWidget#navigation {{
                 background-color: {COLOR.SIDEBAR_BG};
                 border: none;
                 padding-top: 20px;
                 font-size: {FONT_SIZE.MD}px;
+                color: {COLOR.SIDEBAR_TEXT};
             }}
-            /* 分组标题行由 item 级 ForegroundRole 控制次要色，
-               故基础规则不设 color（避免 QSS 覆盖标题行颜色） */
-            QListWidget::item {{
+            /* 基础文字色同时保证未选中导航项和分组标题在深色侧栏上清晰可读。 */
+            QListWidget#navigation::item {{
                 padding: 9px 14px;
                 border-radius: {RADIUS.BUTTON}px;
                 margin: 2px 8px;
                 border-left: 3px solid transparent;
             }}
-            QListWidget::item:selected {{
+            QListWidget#navigation::item:disabled {{ color: {COLOR.SIDEBAR_TEXT}; }}
+            QListWidget#navigation::item:selected {{
                 background-color: {COLOR.SIDEBAR_HOVER};
                 color: {COLOR.SIDEBAR_TEXT};
                 border-left: 3px solid {COLOR.PRIMARY};
             }}
-            QListWidget::item:hover:!selected {{
+            QListWidget#navigation::item:hover:!selected {{
                 background-color: {COLOR.SIDEBAR_HOVER};
             }}
             QStackedWidget {{

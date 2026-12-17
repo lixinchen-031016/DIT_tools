@@ -18,6 +18,7 @@ def scan_files(
     extensions: Iterable[str] | None = None,
     *,
     recursive: bool = True,
+    strict: bool = False,
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     batch_size: int = 500,
@@ -37,7 +38,7 @@ def scan_files(
         return [base] if _matches(base, extensions, include_hidden) else []
     allowed = {extension.lower() for extension in extensions} if extensions else None
     files, batch = [], []
-    for path in _iter_scan_paths(base, recursive, include_hidden, cancel_check):
+    for path in _iter_scan_paths(base, recursive, include_hidden, cancel_check, strict):
         if cancel_check and cancel_check():
             raise InterruptedError("文件扫描已取消")
         if not _is_visible_file(path, include_hidden):
@@ -59,6 +60,7 @@ def _iter_scan_paths(
     recursive: bool,
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
+    strict: bool = False,
 ):
     """以可中断的 scandir 遍历返回路径，避免 rglob 卡住取消响应。"""
     pending = [base]
@@ -69,6 +71,8 @@ def _iter_scan_paths(
         try:
             entries = list(os.scandir(directory))
         except OSError:
+            if strict:
+                raise
             continue
         for entry in reversed(entries):
             if cancel_check and cancel_check():
@@ -77,12 +81,21 @@ def _iter_scan_paths(
                 # 隐藏目录整体跳过，避免扫描 System Volume Information 等系统目录
                 continue
             path = Path(entry.path)
+            if strict:
+                # is_file() 在部分 Python 版本会吞掉权限错误。
+                path.stat()
             yield path
             if recursive:
                 try:
                     if entry.is_dir(follow_symlinks=False):
+                        if os.name == "nt" and getattr(
+                            entry.stat(follow_symlinks=False), "st_reparse_tag", 0
+                        ) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003):
+                            continue
                         pending.append(path)
                 except OSError:
+                    if strict:
+                        raise
                     continue
         if not recursive:
             break

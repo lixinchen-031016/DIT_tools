@@ -3,10 +3,9 @@
 from datetime import timedelta
 from pathlib import Path
 
-from DITWorkstation.Models import MediaAsset, OperationStatus, RenameRule, ShootingLog
+from DITWorkstation.Models import MediaAsset, OperationStatus, ShootingLog
 from DITWorkstation.Services.asset_relink_service import AssetRelinkService
 from DITWorkstation.Services.database_service import DatabaseService
-from DITWorkstation.Services.rename_service import RenameService
 from DITWorkstation.Utils import normalize_path, now_local
 
 
@@ -172,30 +171,4 @@ def test_relink_preview_uses_relative_path_and_keeps_conflicts_unapplied(
     assert db_service.get_media_asset("match").file_path == normalize_path(str(matched))
     assert db_service.get_media_asset("conflict").file_path == normalize_path(
         "/legacy/B/duplicate.cr3"
-    )
-
-
-def test_rename_rollback_requires_recorded_unmodified_files(
-    db_service, project, tmp_path
-):
-    old = tmp_path / "original.cr3"
-    old.write_bytes(b"data")
-    db_service.add_media_asset(_asset(project.project_id, "rename-asset", old))
-    service = RenameService()
-    renamed = service.execute_rename([str(old)], RenameRule(pattern="renamed_{number}"))
-    old_path, new_path = renamed[0]
-    assert db_service.update_asset_path_by_old_path(
-        old_path, new_path, Path(new_path).name
-    )
-    history = db_service.create_rename_history(renamed, project.project_id)
-
-    result = service.rollback_rename(db_service, history.recovery_id)
-    assert result.status is OperationStatus.SUCCESS
-    assert Path(old_path).is_file() and not Path(new_path).exists()
-    assert db_service.get_media_asset("rename-asset").file_path == normalize_path(
-        old_path
-    )
-    assert (
-        service.rollback_rename(db_service, history.recovery_id).status
-        is OperationStatus.CONFLICT
     )

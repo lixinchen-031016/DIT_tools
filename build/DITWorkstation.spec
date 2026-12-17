@@ -121,8 +121,6 @@ a = Analysis(
     # 随包分发用户手册（帮助菜单「用户手册...」在应用内渲染）
     datas=[
         (str(PROJECT_ROOT / "DITWorkstation" / "docs"), "docs"),
-        (str(PROJECT_ROOT / "DITWorkstation" / "DITWorkstation" / "Plugins" / "ps_skill"),
-         "DITWorkstation/Plugins/ps_skill"),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -185,7 +183,6 @@ if sys.platform == "darwin":
             "CFBundleShortVersionString": APP_VERSION,
             "CFBundleVersion": BUILD_NUMBER,
             "NSHighResolutionCapable": True,
-            "NSAppleEventsUsageDescription": "DIT工作站需要访问文件以管理媒体素材。",
             "NSPhotoLibraryUsageDescription": "DIT工作站需要访问照片库以管理摄影素材。",
         },
     )

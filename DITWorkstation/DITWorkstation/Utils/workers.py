@@ -88,8 +88,8 @@ class WorkerThread(_WorkerStateMixin, QThread):
     "got multiple values for argument" 的坑。
 
     调用方若自行提供 ``progress_callback`` / ``file_completed_callback``
-    （如 rename_view 用 lambda 桥接到自定义信号），只需保持两个开关为
-    False（默认），传入的回调会原样透传，不会被覆盖。
+    调用方自行提供回调时，只需保持两个开关为 False（默认），传入的回调
+    会原样透传，不会被覆盖。
     """
 
     progress = Signal(str, float, str)

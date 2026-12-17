@@ -22,11 +22,7 @@ from PySide6.QtWidgets import (
     QWizardPage,
 )
 
-from DITWorkstation.App.feature_flags import (
-    ensure_personal_default_workspace_path,
-    is_minimal_mode,
-    is_team_mode,
-)
+from DITWorkstation.App.feature_flags import is_personal_mode
 from DITWorkstation.Utils import get_db_service, logger, pick_directory
 
 # ===== 常量 =====
@@ -91,40 +87,10 @@ _PROJECT_HINT = (
     "为本次拍摄任务创建一个项目，例如「镜头组A」。\n该项目将归属于上一步创建的工作区。"
 )
 
-# 个人模式：无工作区概念，项目由数据库自动归入 default 工作区
-_PROJECT_HINT_PERSONAL = (
-    "为本次拍摄任务创建一个项目，例如「2026 春季外拍」。\n"
-    "项目是单次拍摄任务的素材集合，创建后即可开始导入素材。"
+_WELCOME_TEXT_PERSONAL = (
+    "先选择工作区目录，再创建项目。复制的素材将保存到工作区下的项目目录。"
 )
-
-_FINISH_TEXT_PERSONAL = (
-    "✓ 项目初始化完成。\n\n"
-    "后续工作流建议：\n"
-    "  • 去「媒体导入」扫描存储卡并导入素材\n"
-    "  • 去「数据备份」为素材做一个目标的安全备份\n"
-    "  • 用「素材库」按关键词/类型/日期快速定位素材\n\n"
-    "点击「完成」进入主界面。"
-)
-
-# 极简模式：仅保留媒体导入，文案只提示导入这一条链路
-_WELCOME_TEXT_MINIMAL = (
-    "本向导将引导你完成项目初始化，约 1 分钟。\n\n"
-    "极简模式只保留「媒体导入」一项功能：\n"
-    "  ① 创建项目 → ② 选择素材目录 → ③ 导入（复制到本机指定保存目录）\n\n"
-    "项目用于归集本次导入的素材；导入的素材会复制到你设置的保存目录下\n"
-    "（<保存目录>/<项目名>/），原文件位置保持不动。\n\n"
-    "如需使用备份、检索、报告等完整功能，可在「设置 → 使用场景」中\n"
-    "切换到团队模式或个人模式。"
-)
-
-_FINISH_TEXT_MINIMAL = (
-    "✓ 项目初始化完成。\n\n"
-    "接下来：\n"
-    "  • 进入「媒体导入」选择素材所在目录并扫描\n"
-    "  • 在「保存位置」中确认或修改素材复制到本机的目标目录\n"
-    "  • 勾选要导入的文件后点击「开始导入」\n\n"
-    "点击「完成」进入主界面。"
-)
+_FINISH_TEXT_PERSONAL = "工作区和项目已创建。可前往「导入」校验、复制或提取 RAW，使用「备份」保存副本，在首页检索项目素材。"
 
 # 合并后的 SOP 提示（原 3 页内容整合为 1 页，避免向导页数过多）
 # 同时用于：首启向导第 4 页 + 帮助菜单「SOP 操作链说明」
@@ -156,7 +122,6 @@ SOP_GUIDE_TEXT = (
     "  • 插卡后自动从 EXIF 识别相机品牌机型，多卡自动排队串行处理\n\n"
     "进阶效率工具：\n"
     "  • 「设置 → 存储卡」可配置插卡自动化（自动导入/备份/RAW 提取/\n"
-    "    重命名/报告）与 post-ingest 钩子（完成后自动执行通知/webhook）\n"
     "  • 「设置 → KIOSK 跟机模式…」提供全屏「插卡即备份」界面，\n"
     "    适合交给跟机员操作"
 )
@@ -193,14 +158,10 @@ class FirstRunWizard(QWizard):
         self._created_workspace_path = ""  # 工作区物理目录（用于后续默认复制路径）
         self._created_project_id = None
 
-        # 页面顺序按功能模式裁剪：
-        #   团队模式：欢迎 → 创建工作区 → 创建项目 → SOP 提示 → 完成
-        #   个人模式：欢迎 → 创建项目 → 完成（数据库自动准备 default 工作区）
         self.addPage(_WelcomePage())
-        if is_team_mode():
-            self.addPage(_CreateWorkspacePage(self))
+        self.addPage(_CreateWorkspacePage(self))
         self.addPage(_CreateProjectPage(self))
-        if is_team_mode():
+        if not is_personal_mode():
             self.addPage(_SopGuidePage())
         self.addPage(_FinishPage())
 
@@ -212,8 +173,7 @@ class _WelcomePage(QWizardPage):
         super().__init__()
         self.setTitle("欢迎使用 DIT 工作站")
         layout = QVBoxLayout(self)
-        # 极简模式只保留媒体导入，欢迎文案同步精简
-        intro = QLabel(_WELCOME_TEXT_MINIMAL if is_minimal_mode() else _WELCOME_TEXT)
+        intro = QLabel(_WELCOME_TEXT_PERSONAL if is_personal_mode() else _WELCOME_TEXT)
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
@@ -293,13 +253,8 @@ class _CreateProjectPage(QWizardPage):
     def __init__(self, wizard: FirstRunWizard):
         super().__init__()
         self._wizard = wizard
-        if is_team_mode():
-            self.setTitle("在工作区内创建第一个项目")
-            hint_text = _PROJECT_HINT
-        else:
-            # 个人模式：无工作区步骤，项目由数据库自动归入 default 工作区
-            self.setTitle("创建第一个项目")
-            hint_text = _PROJECT_HINT_PERSONAL
+        self.setTitle("在工作区内创建第一个项目")
+        hint_text = _PROJECT_HINT
         layout = QVBoxLayout(self)
 
         hint = QLabel(hint_text)
@@ -363,13 +318,7 @@ class _FinishPage(QWizardPage):
         super().__init__()
         self.setTitle("完成")
         layout = QVBoxLayout(self)
-        # 个人模式不展示日志/报告等团队流程建议；极简模式只提示导入链路
-        if is_team_mode():
-            finish_text = _FINISH_TEXT
-        elif is_minimal_mode():
-            finish_text = _FINISH_TEXT_MINIMAL
-        else:
-            finish_text = _FINISH_TEXT_PERSONAL
+        finish_text = _FINISH_TEXT_PERSONAL if is_personal_mode() else _FINISH_TEXT
         text = QLabel(finish_text)
         text.setWordWrap(True)
         layout.addWidget(text)
@@ -397,10 +346,4 @@ def maybe_show_wizard(parent=None) -> FirstRunWizard | None:
         return None
     wizard = FirstRunWizard(parent)
     wizard.exec()
-    # 非团队模式跳过「创建工作区」步骤：个人模式在此补齐默认物理路径
-    # （保证「复制到工作区」开箱即用），极简模式仅确保 default 工作区存在。
-    try:
-        ensure_personal_default_workspace_path(get_db_service())
-    except Exception as e:
-        logger.debug(f"首启向导后确保非团队模式默认工作区路径失败: {e}")
     return wizard

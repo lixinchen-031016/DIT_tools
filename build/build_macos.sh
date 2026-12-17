@@ -42,7 +42,11 @@ if ! command -v mediainfo >/dev/null 2>&1; then
 fi
 
 echo "=== [2/6] 创建/复用 venv ==="
-if [[ ! -d ".venv" ]]; then
+if [[ -e ".venv" && ! -x ".venv/bin/python" ]]; then
+    echo "错误：检测到其他平台或损坏的 .venv，请删除后重试"
+    exit 1
+fi
+if [[ ! -x ".venv/bin/python" ]]; then
     "$PYTHON" -m venv .venv
 fi
 # shellcheck disable=SC1091

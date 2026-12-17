@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Services.raw_extraction_service import RawExtractionService
 
 
@@ -185,7 +186,11 @@ class TestRawExtractionService(unittest.TestCase):
             cancel_check=None,
         ):
             result = orig(
-                src_path, dest_path, algorithm, progress_callback, cancel_check
+                src_path,
+                dest_path,
+                algorithm or ChecksumAlgorithm.XXHASH64,
+                progress_callback,
+                cancel_check,
             )
             # 第一个文件完成后即触发取消（须在拷贝之后，避免中途 InterruptedError）
             service._set_cancelled(True)

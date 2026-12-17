@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from DITWorkstation.App.feature_flags import is_enabled
 from DITWorkstation.App.session_context import (
     get_current_project_id,
     get_current_workspace_id,
@@ -99,11 +98,7 @@ class WorkspaceProjectSelector(QWidget):
         self._show_new_project = show_new_project
         self._show_delete_project = show_delete_project
         # 个人模式默认隐藏工作区控件（功能模式开关统一裁决）
-        self._show_workspace = (
-            is_enabled("workspace_selector")
-            if show_workspace is None
-            else show_workspace
-        )
+        self._show_workspace = True if show_workspace is None else show_workspace
         self._none_label = none_label
         self._broadcast_none = broadcast_none
         self._buttons_below = buttons_below

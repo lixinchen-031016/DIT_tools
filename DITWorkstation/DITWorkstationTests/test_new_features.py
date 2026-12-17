@@ -35,6 +35,7 @@ class TestScheduledTaskService:
         svc.trigger_now("t1")
         assert counter[0] == 1
         state = svc.task_state("t1")
+        assert state is not None
         assert state["interval_hours"] == 24
 
     def test_trigger_unknown_noop(self):

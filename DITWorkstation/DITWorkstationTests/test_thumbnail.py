@@ -65,6 +65,7 @@ class TestThumbnailService(unittest.TestCase):
         path = self._make_jpeg()
         data = self.service._generate(str(path), "image", 64)
         self.assertIsNotNone(data)
+        assert data is not None
         # 手动写入一个缓存文件（模拟异步生成完成后的落盘）
         cache_file = self.service.cache_dir / "test_key_64.png"
         cache_file.write_bytes(data)

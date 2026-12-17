@@ -70,10 +70,12 @@ def _backup_with_one_failure(tmp_path, monkeypatch):
     ):
         if "f1.dat" in str(src_path):
             raise OSError("模拟拷贝失败")
+        from DITWorkstation.Models import ChecksumAlgorithm
+
         return original(
             src_path,
             dest_path,
-            algorithm=algorithm,
+            algorithm=algorithm or ChecksumAlgorithm.XXHASH64,
             progress_callback=progress_callback,
             **kwargs,
         )
@@ -95,6 +97,7 @@ def test_failed_files_collected_and_persisted(tmp_path, monkeypatch):
 
     # DB 持久化
     raw = db.get_backup_job(job.job_id)
+    assert raw is not None
     assert raw is not None
     assert raw["status"] == "failed"
     assert "f1.dat" in raw["targets"][0]["failed_files"]
@@ -130,6 +133,7 @@ def test_retry_failed_files_only_retries_failures(tmp_path, monkeypatch):
     assert (dst / "f2.dat").stat().st_mtime_ns == m2
 
     raw = db.get_backup_job(job.job_id)
+    assert raw is not None
     assert raw["status"] == "completed"
     assert raw["targets"][0]["failed_files"] == []
 
@@ -275,6 +279,7 @@ def test_running_backup_is_recovered_as_retryable(tmp_path):
 
     recovered = DatabaseService(db_path=db_path)
     raw = recovered.get_backup_job("running-1")
+    assert raw is not None
     assert raw["status"] == "failed"
     assert raw["targets"][0]["failed_files"] == ["unfinished.dat"]
     assert raw["targets"][0]["pending_files"] == []

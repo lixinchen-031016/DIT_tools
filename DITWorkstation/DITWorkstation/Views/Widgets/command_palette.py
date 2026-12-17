@@ -42,7 +42,6 @@ class CommandPalette(QDialog):
         ("📁 媒体导入", "import"),
         ("📦 数据备份", "backup"),
         ("🎞 RAW 提取", "raw"),
-        ("✏️ 文件重命名", "rename"),
         ("🔍 素材库", "library"),
     ]
 

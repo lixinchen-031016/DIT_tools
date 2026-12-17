@@ -1,12 +1,14 @@
 """安全拷贝与多重备份服务"""
 
 import shutil
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from glob import escape
 from pathlib import Path
 
 from DITWorkstation.App import config
@@ -25,6 +27,13 @@ from DITWorkstation.Utils import (
     logger,
     now_local,
     scan_files,
+)
+from DITWorkstation.Utils.common import (
+    contained_path,
+    local_path,
+    normalize_name_key,
+    portable_relative_path,
+    stored_relative_path,
 )
 
 
@@ -54,7 +63,7 @@ class BackupService:
         Returns:
             文件信息列表 [{path, size, name, relative}]
         """
-        source = Path(source_path)
+        source = local_path(source_path)
         if not source.exists():
             raise FileNotFoundError(f"源路径不存在: {source_path}")
 
@@ -71,17 +80,26 @@ class BackupService:
                 }
             )
         else:
-            for item in scan_files(source):
+            for item in scan_files(source, strict=True):
                 stat = item.stat()
                 files.append(
                     {
                         "path": str(item),
                         "size": stat.st_size,
                         "name": item.name,
-                        "relative": str(item.relative_to(source)),
+                        "relative": item.relative_to(source).as_posix(),
                         "mtime_ns": stat.st_mtime_ns,
                     }
                 )
+        seen = set()
+        for item_info in files:
+            rel = item_info["relative"]
+            if Path(rel).as_posix() != portable_relative_path(rel).as_posix():
+                raise ValueError(f"源文件名包含路径分隔符: {rel}")
+            key = normalize_name_key(rel)
+            if key in seen:
+                raise ValueError(f"备份文件名在目标系统可能重复: {rel}")
+            seen.add(key)
         return files
 
     @staticmethod
@@ -106,7 +124,18 @@ class BackupService:
         total_bytes = sum(f["size"] for f in files)
 
         targets = []
+        source = local_path(source_path).resolve()
+        target_roots = set()
         for tp in target_paths:
+            root = local_path(tp).resolve()
+            key = normalize_name_key(root.as_posix())
+            if (
+                root.is_relative_to(source)
+                or key in target_roots
+                or (source.is_file() and (root / source.name).resolve() == source)
+            ):
+                raise ValueError(f"备份目标与源路径重叠或重复: {tp}")
+            target_roots.add(key)
             target_name = Path(tp).name or tp
             targets.append(
                 BackupTarget(
@@ -358,32 +387,31 @@ class BackupService:
         """
         snapshot_index = (loc_to_snapshots or {}).get(loc, {})
         relative = snapshot_index.get(asset.file_path)
-        if relative:
-            return str(Path(loc) / relative)
-
-        src_root = loc_to_source.get(loc)
-        if src_root:
-            try:
-                # 统一解析两侧路径（macOS /var → /private/var），避免表示形式
-                # 不一致导致 relative_to 失败
-                try:
-                    root = Path(src_root).resolve()
-                except OSError:
-                    root = Path(src_root)
-                rel = Path(asset.file_path).relative_to(root)
-                return str(Path(loc) / rel)
-            except ValueError:
-                pass
         try:
-            target_root = Path(loc)
-            candidates = list(target_root.glob(Path(asset.file_name).name))
-            if not candidates:
-                candidates = list(target_root.glob(f"*/{Path(asset.file_name).name}"))
-            if not candidates:
-                candidates = list(target_root.glob(f"*/*/{Path(asset.file_name).name}"))
-            if candidates:
-                return str(candidates[0])
-        except OSError:
+            root = local_path(loc)
+            if not relative and (source := loc_to_source.get(loc)):
+                try:
+                    relative = stored_relative_path(asset.file_path, source)
+                except (ValueError, OSError):
+                    pass
+            if relative and relative != ".":
+                return str(contained_path(root, relative))
+            name = portable_relative_path(asset.file_name)
+            if len(name.parts) != 1:
+                return None
+            # 字面匹配含方括号的相机文件名。同名候选不自动选取。
+            matches = []
+            for prefix in ("", "*/", "*/*/"):
+                for candidate in root.glob(prefix + escape(name.name)):
+                    if candidate.is_file():
+                        matches.append(
+                            contained_path(root, candidate.relative_to(root).as_posix())
+                        )
+                        if len(matches) > 1:
+                            return None
+            if matches:
+                return str(matches[0])
+        except (OSError, ValueError, RuntimeError):
             pass
         return None
 
@@ -794,10 +822,12 @@ class BackupService:
         """
         if verify is None:
             verify = config.verify_after_copy
-        target_path = Path(target.path)
         try:
+            target_path = local_path(target.path)
+            if target_path.resolve().is_relative_to(source.resolve()):
+                raise ValueError("目标不能位于源目录中")
             target_path.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
+        except (ValueError, OSError) as e:
             target.status = CopyStatus.FAILED
             target.error_message = f"无法创建目标目录: {e}"
             return
@@ -813,11 +843,16 @@ class BackupService:
 
             src_file = Path(file_info["path"])
             relative = file_info.get("relative", src_file.name)
-            dest_file = target_path / relative
+            staging = None
 
             try:
+                dest_file = contained_path(target_path, relative)
+                if dest_file.is_symlink() or (
+                    dest_file.exists() and dest_file.samefile(src_file)
+                ):
+                    raise ValueError(f"目标为链接或与源文件相同: {relative}")
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
+            except (OSError, ValueError, RuntimeError) as e:
                 failed_files.append(relative)
                 failed_errors[relative] = f"无法创建目录: {e}"
                 if relative in target.pending_files:
@@ -894,11 +929,16 @@ class BackupService:
                     except Exception as e:
                         logger.warning(f"断点校验失败，重新拷贝 {src_file.name}: {e}")
 
+                # Windows 要求先关闭句柄。临时文件与目标同卷，校验通过才替换。
+                with tempfile.NamedTemporaryFile(
+                    dir=dest_file.parent, prefix=".dit-", delete=False
+                ) as temp:
+                    staging = Path(temp.name)
                 start_time = time.time()
                 # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
                 source_checksum = self.checksum_service.copy_file_with_checksum(
                     str(src_file),
-                    str(dest_file),
+                    str(staging),
                     algorithm,
                     lambda p, i=i, src_file=src_file: self._report_progress(
                         progress_callback,
@@ -920,7 +960,7 @@ class BackupService:
                         f"验证: {src_file.name}",
                     )
                     verified = self.checksum_service.verify_file(
-                        str(dest_file),
+                        str(staging),
                         source_checksum.hash_value,
                         algorithm,
                         cancel_check=self._is_cancelled,
@@ -928,6 +968,10 @@ class BackupService:
                     if not verified:
                         raise OSError(f"校验和验证失败: {src_file.name}")
 
+                if self._is_cancelled():
+                    raise InterruptedError("备份已取消")
+                staging.replace(dest_file)
+                staging = None
                 target.completed_files += 1
                 target.copied_bytes += file_info["size"]
                 if relative in target.pending_files:
@@ -963,11 +1007,12 @@ class BackupService:
                 if persist_callback:
                     persist_callback()
                 logger.error(f"文件拷贝失败 {relative}: {e}")
-                # 清理残缺/损坏的目标文件，避免残留半成品影响后续复检
-                try:
-                    dest_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            finally:
+                if staging is not None:
+                    try:
+                        staging.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning(f"临时文件清理失败: {staging}: {exc}")
 
         if self._is_cancelled():
             target.status = CopyStatus.CANCELLED

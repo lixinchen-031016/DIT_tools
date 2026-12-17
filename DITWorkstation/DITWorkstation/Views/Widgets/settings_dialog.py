@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,12 +29,10 @@ from PySide6.QtWidgets import (
 
 from DITWorkstation.App import config
 from DITWorkstation.App.feature_flags import (
+    USAGE_PRESETS,
     UsageMode,
-    get_minimal_import_target_dir,
     get_usage_mode,
     is_enabled,
-    is_minimal_mode,
-    set_minimal_import_target_dir,
     set_usage_mode,
 )
 from DITWorkstation.Services.card_automation_service import SOP_STEPS
@@ -69,17 +67,8 @@ _SOP_STEP_LABELS = {
     "import": "导入素材",
     "backup": "备份",
     "raw_extract": "RAW 提取",
-    "rename": "重命名",
     "report": "报告",
 }
-
-#: 自动重命名模板预设（与文件重命名视图的 4 种预设一致）
-_RENAME_PATTERN_PRESETS = (
-    "{scene}_{shot}_{take}_{number}",
-    "{scene}_{shot}_{take}_{original}",
-    "{prefix}_{scene}_{number}",
-    "{date}_{scene}_{shot}_{number}",
-)
 
 
 def _post_ingest_hook_presets() -> list[tuple[str, str]]:
@@ -125,7 +114,7 @@ def _post_ingest_hook_presets() -> list[tuple[str, str]]:
                     "$env:DIT_SOURCE_PATH, 'DIT 工作站 - 相机卡处理完成')\""
                 ),
             ),
-            ("Windows 打开源卡目录", "explorer %DIT_SOURCE_PATH%"),
+            ("Windows 打开源卡目录", 'explorer "%DIT_SOURCE_PATH%"'),
             (
                 "追加日志到临时文件",
                 'echo %DIT_SOURCE_PATH% >> "%TEMP%\\dit_hooks.log"',
@@ -157,16 +146,10 @@ def _post_ingest_hook_presets() -> list[tuple[str, str]]:
     ]
 
 
-#: 使用模式值 → 展示名（模式切换提示文案用）
-_MODE_LABELS = {
-    UsageMode.TEAM: "团队模式",
-    UsageMode.PERSONAL: "个人模式",
-    UsageMode.MINIMAL: "极简模式",
-}
-
-
 class SettingsDialog(QDialog):
     """应用设置对话框"""
+
+    usage_mode_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -212,64 +195,21 @@ class SettingsDialog(QDialog):
         usage_row = QHBoxLayout()
         usage_row.addWidget(QLabel("界面模式:"))
         self.usage_mode_combo = QComboBox()
-        self.usage_mode_combo.addItem(
-            "团队模式（完整 DIT 工作流）", UsageMode.TEAM.value
-        )
-        self.usage_mode_combo.addItem(
-            "个人模式（独立创作者）", UsageMode.PERSONAL.value
-        )
-        self.usage_mode_combo.addItem("极简模式（仅媒体导入）", UsageMode.MINIMAL.value)
+        for mode, preset in USAGE_PRESETS.items():
+            self.usage_mode_combo.addItem(preset.label, mode.value)
         self.usage_mode_combo.setToolTip(
-            "个人模式隐藏拍摄日志、素材评级、报告、模板、归档等团队功能，\n"
-            "仅保留项目管理、导入、单目标备份、RAW 提取、重命名与检索。\n"
-            "极简模式仅保留「媒体导入」，其余模块全部隐藏，并可自定义\n"
-            "导入素材复制到本机时的保存目录。\n"
-            "切换后重启应用生效；数据库数据不受影响，可随时切回。"
+            "普通版在首页检索素材，在导入中提取 RAW。两版共享工作区、项目和完整备份。"
         )
         self.usage_mode_combo.currentIndexChanged.connect(self._on_usage_mode_changed)
         usage_row.addWidget(self.usage_mode_combo)
         usage_row.addStretch()
         usage_layout.addLayout(usage_row)
-        usage_hint = QLabel("模式切换在重启应用后生效")
+        usage_hint = QLabel("切换立即生效，当前项目和进行中的任务会保留。")
         usage_hint.setStyleSheet(
             f"color: {COLOR.TEXT_SECONDARY}; font-size: {FONT_SIZE.SM}px;"
         )
         usage_layout.addWidget(usage_hint)
 
-        # ---- 极简模式专属：媒体保存目录（自定义路径设置项）----
-        # 仅当「界面模式」下拉选中极简模式时可见，便于切换后立即完成设置。
-        self.minimal_dir_widget = QWidget()
-        minimal_dir_box = QVBoxLayout(self.minimal_dir_widget)
-        minimal_dir_box.setContentsMargins(0, 4, 0, 0)
-        minimal_dir_box.setSpacing(6)
-
-        minimal_dir_title = QLabel("媒体保存目录（导入的素材复制到 <目录>/<项目名>/）:")
-        minimal_dir_title.setWordWrap(True)
-        minimal_dir_title.setStyleSheet(f"color: {COLOR.TEXT_PRIMARY};")
-        minimal_dir_box.addWidget(minimal_dir_title)
-
-        minimal_dir_row = QHBoxLayout()
-        self.minimal_dir_label = QLabel("")
-        self._style_path_label(self.minimal_dir_label)
-        minimal_dir_row.addWidget(self.minimal_dir_label, 1)
-        self.minimal_dir_change_btn = QPushButton("选择…")
-        self.minimal_dir_change_btn.setToolTip("选择导入素材在本机的目标保存目录")
-        self.minimal_dir_change_btn.clicked.connect(self._change_minimal_import_dir)
-        minimal_dir_row.addWidget(self.minimal_dir_change_btn)
-        self.minimal_dir_open_btn = QPushButton("打开")
-        self.minimal_dir_open_btn.setToolTip("在文件管理器中打开保存目录")
-        self.minimal_dir_open_btn.clicked.connect(self._open_minimal_import_dir)
-        minimal_dir_row.addWidget(self.minimal_dir_open_btn)
-        self.minimal_dir_clear_btn = QPushButton("清除")
-        self.minimal_dir_clear_btn.setToolTip(
-            "清除保存目录设置（导入时将重新提示选择）"
-        )
-        self.minimal_dir_clear_btn.clicked.connect(self._clear_minimal_import_dir)
-        minimal_dir_row.addWidget(self.minimal_dir_clear_btn)
-        minimal_dir_box.addLayout(minimal_dir_row)
-
-        self.minimal_dir_widget.setVisible(is_minimal_mode())
-        usage_layout.addWidget(self.minimal_dir_widget)
         general_page.addWidget(usage_group)
 
         # ===== 数据存储位置 =====
@@ -382,8 +322,6 @@ class SettingsDialog(QDialog):
             self._on_verify_source_reread_toggled
         )
         backup_layout.addWidget(self.verify_source_reread_check)
-        # 极简模式无备份模块，隐藏其专属默认项
-        backup_group.setVisible(not is_minimal_mode())
         verify_page.addWidget(backup_group)
 
         # ===== 存储卡自动识别 =====
@@ -453,26 +391,6 @@ class SettingsDialog(QDialog):
         )
         volume_layout.addWidget(self.auto_card_raw_output_field)
 
-        # ---- 自动重命名模板：预设下拉（可编辑）+ 手动输入混合 ----
-        self.auto_card_rename_pattern_label = QLabel("自动重命名模板:")
-        volume_layout.addWidget(self.auto_card_rename_pattern_label)
-        self.auto_card_rename_combo = QComboBox()
-        self.auto_card_rename_combo.setEditable(True)
-        for pattern in _RENAME_PATTERN_PRESETS:
-            self.auto_card_rename_combo.addItem(pattern, pattern)
-        self.auto_card_rename_combo.setToolTip(
-            "从预设模板选择后可再手动修改；支持变量：{scene} {shot} {take} "
-            "{original} {number} {prefix} {suffix} {date}"
-        )
-        self.auto_card_rename_combo.activated.connect(self._on_rename_preset_activated)
-        combo_line = self.auto_card_rename_combo.lineEdit()
-        if combo_line is not None:
-            combo_line.setPlaceholderText(
-                "rename 步骤的命名模板，例如 {scene}_{number}"
-            )
-            combo_line.textEdited.connect(self._save_advanced_card_automation)
-        volume_layout.addWidget(self.auto_card_rename_combo)
-
         # ---- 自动报告路径：浏览选择 + 手动输入混合 ----
         self.auto_card_report_path_label = QLabel("自动报告路径:")
         volume_layout.addWidget(self.auto_card_report_path_label)
@@ -540,8 +458,6 @@ class SettingsDialog(QDialog):
             *self._sop_step_checks.values(),
             self.auto_card_raw_output_label,
             self.auto_card_raw_output_field,
-            self.auto_card_rename_pattern_label,
-            self.auto_card_rename_combo,
             self.auto_card_report_path_label,
             self.auto_card_report_path_edit,
             self.auto_card_report_browse_btn,
@@ -583,8 +499,6 @@ class SettingsDialog(QDialog):
             f"color: {COLOR.TEXT_SECONDARY}; font-size: {FONT_SIZE.SM}px;"
         )
         integrity_layout.addWidget(integrity_hint)
-        # 极简模式无备份/校验模块，隐藏该分组
-        integrity_group.setVisible(not is_minimal_mode())
         verify_page.addWidget(integrity_group)
 
         settings_io_group = QGroupBox("设置迁移")
@@ -648,10 +562,6 @@ class SettingsDialog(QDialog):
             max(0, self.usage_mode_combo.findData(get_usage_mode().value))
         )
         self.usage_mode_combo.blockSignals(False)
-        # 保存目录可见性跟随下拉当前选择（而非已持久化模式），
-        # 保证用户切换到极简模式后可立即设置目录
-        self._sync_minimal_dir_visibility()
-        self._refresh_minimal_dir_label()
 
         self.db_dir_label.setText(str(config.effective_db_dir))
         self.report_dir_label.setText(str(config.report_dir))
@@ -722,9 +632,6 @@ class SettingsDialog(QDialog):
             check.setChecked(step in saved_steps)
             check.blockSignals(False)
         self.auto_card_raw_output_field.set_path(config.auto_card_raw_output_dir)
-        self.auto_card_rename_combo.blockSignals(True)
-        self.auto_card_rename_combo.setEditText(config.auto_card_rename_pattern)
-        self.auto_card_rename_combo.blockSignals(False)
         self.auto_card_report_path_edit.setText(config.auto_card_report_path)
         self.post_ingest_hook_combo.blockSignals(True)
         hook_line = self.post_ingest_hook_combo.lineEdit()
@@ -735,116 +642,15 @@ class SettingsDialog(QDialog):
     # ===== 使用场景（功能模式开关）=====
 
     def _on_usage_mode_changed(self, index: int):
-        """切换使用场景：立即写入 app_config.usage_mode，提示重启后生效。
-
-        不尝试动态重建已存在的主窗口（设计文档 6.4：模式在启动时确定）。
-        """
-        value = self.usage_mode_combo.itemData(index)
-        try:
-            mode = UsageMode(value)
-        except ValueError:
-            logger.warning(f"非法使用模式值: {value!r}，忽略")
+        if index < 0:
             return
-        # 无论是否发生实际切换，都同步保存目录设置项的可见性，
-        # 避免用户切到极简模式时看不到唯一的路径设置入口
-        self._sync_minimal_dir_visibility()
+        mode = UsageMode(self.usage_mode_combo.itemData(index))
         if mode == get_usage_mode():
             return
-        try:
-            set_usage_mode(mode)
-        except ValueError:
-            logger.warning(f"写入使用模式失败: {value!r}")
-            return
-        mode_text = _MODE_LABELS.get(mode, mode.value)
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Information)
-        box.setWindowTitle("使用场景已切换")
-        extra = ""
-        if mode == UsageMode.MINIMAL:
-            extra = (
-                "极简模式仅保留「媒体导入」，其余模块将全部隐藏。\n"
-                "请在下方「媒体保存目录」中指定素材复制到本机的位置。\n\n"
-            )
-        box.setText(
-            f"已切换为{mode_text}，重启应用后生效。\n"
-            "数据库数据不受影响，可随时切回。\n\n" + extra + "是否立即重启？"
-        )
-        restart_btn = box.addButton("立即重启", QMessageBox.AcceptRole)
-        later_btn = box.addButton("稍后重启", QMessageBox.RejectRole)
-        box.setDefaultButton(later_btn)
-        box.exec()
-        if box.clickedButton() is restart_btn:
-            self._restart_app()
-
-    # ===== 极简模式媒体保存目录 =====
-
-    def _sync_minimal_dir_visibility(self):
-        """按「界面模式」下拉的当前选择显示/隐藏保存目录设置项。"""
-        widget = getattr(self, "minimal_dir_widget", None)
-        if widget is None:
-            return
-        widget.setVisible(
-            self.usage_mode_combo.currentData() == UsageMode.MINIMAL.value
-        )
-
-    def _refresh_minimal_dir_label(self):
-        """刷新保存目录显示（未设置时给出明确提示）。"""
-        label = getattr(self, "minimal_dir_label", None)
-        if label is None:
-            return
-        target = get_minimal_import_target_dir()
-        if target:
-            label.setText(target)
-            label.setStyleSheet(
-                f"color: {COLOR.TEXT_SECONDARY}; font-size: {FONT_SIZE.SM}px;"
-            )
-        else:
-            label.setText("（未设置，导入时会提示选择）")
-            label.setStyleSheet(f"color: {COLOR.WARNING}; font-size: {FONT_SIZE.SM}px;")
-
-    def _change_minimal_import_dir(self):
-        """选择并持久化极简模式媒体保存目录（校验可写，失败给出明确提示）。"""
-        current = get_minimal_import_target_dir()
-        new_dir = pick_directory(
-            self,
-            "选择极简模式媒体保存目录",
-            current or str(Path.home()),
-            category="minimal_import",
-        )
-        if not new_dir:
-            return
-        try:
-            saved = set_minimal_import_target_dir(new_dir)
-        except ValueError as exc:
-            QMessageBox.warning(self, "无法使用", str(exc))
-            return
-        self._refresh_minimal_dir_label()
-        QMessageBox.information(
-            self,
-            "已更新",
-            "极简模式媒体保存目录已更新：\n"
-            f"{saved}\n\n"
-            "导入的素材将复制到 <该目录>/<项目名>/ 下。",
-        )
-
-    def _clear_minimal_import_dir(self):
-        """清除保存目录设置（导入时将重新提示选择）。"""
-        if not get_minimal_import_target_dir():
-            self._refresh_minimal_dir_label()
-            return
-        set_minimal_import_target_dir("")
-        self._refresh_minimal_dir_label()
-        QMessageBox.information(
-            self, "已清除", "已清除媒体保存目录，导入时将提示重新选择。"
-        )
-
-    def _open_minimal_import_dir(self):
-        """在文件管理器中打开保存目录。"""
-        target = get_minimal_import_target_dir()
-        if not target:
-            QMessageBox.information(self, "提示", "尚未设置媒体保存目录。")
-            return
-        open_in_file_manager(target)
+        set_usage_mode(mode)
+        for widget in self._automation_widgets:
+            widget.setVisible(is_enabled("card_automation"))
+        self.usage_mode_changed.emit()
 
     # ===== 存储位置重设 =====
 
@@ -1001,7 +807,11 @@ class SettingsDialog(QDialog):
             # 打包态：可执行文件自身即应用入口，直接启动
             exe = sys.argv[0]
             args = []
-        started = QProcess.startDetached(exe, args)
+        process = QProcess()
+        process.setProcessEnvironment(QProcessEnvironment.systemEnvironment())
+        if getattr(sys, "frozen", False):
+            process.processEnvironment().insert("PYINSTALLER_RESET_ENVIRONMENT", "1")
+        started, _pid = process.startDetached(exe, args)
         if started:
             QApplication.quit()
         else:
@@ -1137,9 +947,6 @@ class SettingsDialog(QDialog):
         steps = [s for s in SOP_STEPS if self._sop_step_checks[s].isChecked()]
         config.auto_card_steps = steps
         config.auto_card_raw_output_dir = self.auto_card_raw_output_field.path().strip()
-        config.auto_card_rename_pattern = (
-            self.auto_card_rename_combo.currentText().strip()
-        )
         config.auto_card_report_path = self.auto_card_report_path_edit.text().strip()
         hook_line = self.post_ingest_hook_combo.lineEdit()
         config.post_ingest_hook_command = (
@@ -1148,17 +955,9 @@ class SettingsDialog(QDialog):
         save_app_settings(
             auto_card_steps=steps,
             auto_card_raw_output_dir=config.auto_card_raw_output_dir,
-            auto_card_rename_pattern=config.auto_card_rename_pattern,
             auto_card_report_path=config.auto_card_report_path,
             post_ingest_hook_command=config.post_ingest_hook_command,
         )
-
-    def _on_rename_preset_activated(self, index: int):
-        """选择重命名预设：把预设模板填入编辑框并保存。"""
-        pattern = self.auto_card_rename_combo.itemData(index)
-        if pattern:
-            self.auto_card_rename_combo.setEditText(pattern)
-        self._save_advanced_card_automation()
 
     def _on_hook_preset_activated(self, index: int):
         """选择钩子预设：把预设命令填入编辑框并保存。"""

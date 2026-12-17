@@ -36,15 +36,3 @@ def get_plugin(plugin_id: str) -> PluginSpec | None:
 
 def get_plugins() -> tuple[PluginSpec, ...]:
     return tuple(_PLUGINS.values())
-
-
-register_plugin(
-    PluginSpec(
-        plugin_id="adobe.ps_skill",
-        name="Adobe Camera Raw / ps-skill",
-        version="1.0.0",
-        entry_module="DITWorkstation.Services.ps_skill_bridge",
-        resource_package="DITWorkstation.Plugins.ps_skill",
-        description="RAW 调整与 Camera Raw JPG 导出插件",
-    )
-)

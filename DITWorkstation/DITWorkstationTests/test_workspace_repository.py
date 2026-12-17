@@ -109,11 +109,6 @@ def test_lifecycle_and_operation_repositories_share_facade_storage(db_service):
     assert db_service.recycle.restore_item(deleted.recovery_id)
     assert db_service.get_media_asset(asset.asset_id) is not None
 
-    rename = db_service.renames.create(
-        [("/media/clip.mov", "/media/clip-v2.mov")], project.project_id
-    )
-    assert db_service.get_rename_history(rename.recovery_id)
-
     task_id = db_service.tasks.create("仓储任务", project.project_id)
     assert db_service.update_task_history(task_id, "completed")
     assert db_service.get_task_history(project.project_id)[0]["task_id"] == task_id

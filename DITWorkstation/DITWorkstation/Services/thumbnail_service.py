@@ -36,9 +36,11 @@ class ThumbnailService(QObject):
 
     # 缩略图生成完成信号：(cache_key, pixmap)
     thumbnail_ready = Signal(str, QPixmap)
+    _thumbnail_bytes_ready = Signal(str, bytes)
 
     def __init__(self):
         super().__init__()
+        self._thumbnail_bytes_ready.connect(self._emit_thumbnail_pixmap)
         self._cache_dir = config.effective_thumbnail_dir
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         # 复用全局 QThreadPool，限制并发避免大批量导入时抢占资源
@@ -52,6 +54,13 @@ class ThumbnailService(QObject):
             logger.info(
                 "未检测到 ffmpeg，视频缩略图将尝试 macOS QuickLook / PyAV 备选方案"
             )
+
+    @Slot(str, bytes)
+    def _emit_thumbnail_pixmap(self, cache_key: str, data: bytes) -> None:
+        pixmap = QPixmap()
+        pixmap.loadFromData(data)
+        if not pixmap.isNull():
+            self.thumbnail_ready.emit(cache_key, pixmap)
 
     def get_thumbnail(
         self, cache_key: str, file_path: str, asset_type: str, size: int = SIZE_SMALL
@@ -312,7 +321,13 @@ class ThumbnailService(QObject):
             "pipe:1",
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             if result.returncode == 0 and result.stdout:
                 return result.stdout
         except (subprocess.TimeoutExpired, OSError) as e:
@@ -397,10 +412,7 @@ class _ThumbnailWorker(QRunnable):
                 self._cache_file.write_bytes(data)
             except OSError as e:
                 logger.warning(f"缩略图缓存写入失败 {self._cache_file}: {e}")
-            pix = QPixmap()
-            pix.loadFromData(data)
-            if not pix.isNull():
-                self._service.thumbnail_ready.emit(self._cache_key, pix)
+            self._service._thumbnail_bytes_ready.emit(self._cache_key, data)
         finally:
             with self._service._inflight_lock:
                 self._service._inflight.discard((self._cache_key, self._size))

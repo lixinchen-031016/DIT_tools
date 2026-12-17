@@ -25,8 +25,8 @@ def test_settings_dialog_has_usage_mode_selector():
     assert combo is not None, "应存在模式选择下拉框"
     # 应包含两种模式
     texts = [combo.itemText(i) for i in range(combo.count())]
-    assert any("团队模式" in t for t in texts)
-    assert any("个人模式" in t for t in texts)
+    assert any("专业版" in t for t in texts)
+    assert any("普通版" in t for t in texts)
     dialog.close()
 
 
@@ -88,13 +88,13 @@ def test_usage_mode_persistence_after_switch():
     # 保存原始模式
     original_mode = get_usage_mode()
 
-    # 切换到个人模式
+    # 切换到普通版
     set_usage_mode(UsageMode.PERSONAL)
     assert get_usage_mode() == UsageMode.PERSONAL
 
-    # 切换到团队模式
-    set_usage_mode(UsageMode.TEAM)
-    assert get_usage_mode() == UsageMode.TEAM
+    # 切换到专业版
+    set_usage_mode(UsageMode.PROFESSIONAL)
+    assert get_usage_mode() == UsageMode.PROFESSIONAL
 
     # 恢复原始模式
     set_usage_mode(original_mode)
@@ -103,41 +103,43 @@ def test_usage_mode_persistence_after_switch():
 
 def test_usage_mode_switch_to_personal():
     """验证 set_usage_mode(PERSONAL) 正确持久化（不通过对话框，避免 QMessageBox 阻塞）。"""
-    # 先确保当前为团队模式
-    if get_usage_mode() != UsageMode.TEAM:
-        set_usage_mode(UsageMode.TEAM)
-    assert get_usage_mode() == UsageMode.TEAM
+    # 先确保当前为专业版
+    if get_usage_mode() != UsageMode.PROFESSIONAL:
+        set_usage_mode(UsageMode.PROFESSIONAL)
+    assert get_usage_mode() == UsageMode.PROFESSIONAL
 
     set_usage_mode(UsageMode.PERSONAL)
     # set_usage_mode 内部调用 save_app_settings，验证持久化
     assert get_usage_mode() == UsageMode.PERSONAL
 
-    # 清理：恢复团队模式
-    set_usage_mode(UsageMode.TEAM)
+    # 清理：恢复专业版
+    set_usage_mode(UsageMode.PROFESSIONAL)
 
 
 def test_usage_mode_switch_to_team():
     """验证 set_usage_mode(TEAM) 正确持久化（不通过对话框，避免 QMessageBox 阻塞）。"""
-    # 先确保当前为个人模式
+    # 先确保当前为普通版
     if get_usage_mode() != UsageMode.PERSONAL:
         set_usage_mode(UsageMode.PERSONAL)
     assert get_usage_mode() == UsageMode.PERSONAL
 
-    set_usage_mode(UsageMode.TEAM)
-    assert get_usage_mode() == UsageMode.TEAM
+    set_usage_mode(UsageMode.PROFESSIONAL)
+    assert get_usage_mode() == UsageMode.PROFESSIONAL
 
     # 清理
-    set_usage_mode(UsageMode.TEAM)
+    set_usage_mode(UsageMode.PROFESSIONAL)
 
 
 def test_dialog_usage_mode_combo_display():
     """验证对话框打开时下拉框显示当前模式（不切换模式，避免 QMessageBox 阻塞）。"""
-    # 确保为团队模式
-    set_usage_mode(UsageMode.TEAM)
+    # 确保为专业版
+    set_usage_mode(UsageMode.PROFESSIONAL)
     dialog = SettingsDialog()
     combo = dialog.usage_mode_combo
     current_data = combo.itemData(combo.currentIndex())
-    assert current_data == UsageMode.TEAM.value, "团队模式下下拉框应默认选中团队模式"
+    assert current_data == UsageMode.PROFESSIONAL.value, (
+        "专业版下下拉框应默认选中专业版"
+    )
     dialog.close()
 
 
@@ -154,89 +156,12 @@ def test_set_usage_mode_inside_dialog():
     set_usage_mode(UsageMode.PERSONAL)
     assert get_usage_mode() == UsageMode.PERSONAL
 
-    set_usage_mode(UsageMode.TEAM)
-    assert get_usage_mode() == UsageMode.TEAM
+    set_usage_mode(UsageMode.PROFESSIONAL)
+    assert get_usage_mode() == UsageMode.PROFESSIONAL
 
     # 恢复原始模式
-    if original != UsageMode.TEAM:
+    if original != UsageMode.PROFESSIONAL:
         set_usage_mode(original)
 
 
 # ===== 极简模式：下拉项与保存目录设置项 =====
-
-
-def test_settings_dialog_has_minimal_mode_option():
-    """验证「界面模式」下拉包含极简模式选项。"""
-    dialog = SettingsDialog()
-    combo = dialog.usage_mode_combo
-    texts = [combo.itemText(i) for i in range(combo.count())]
-    datas = [combo.itemData(i) for i in range(combo.count())]
-    assert any("极简模式" in t for t in texts)
-    assert UsageMode.MINIMAL.value in datas
-    dialog.close()
-
-
-def test_settings_dialog_minimal_dir_item_visibility(monkeypatch):
-    """保存目录设置项仅在「界面模式」选中极简模式时可见。"""
-    from DITWorkstation.App import config
-
-    monkeypatch.setattr(config, "usage_mode", "team")
-    dialog = SettingsDialog()
-    combo = dialog.usage_mode_combo
-
-    combo.blockSignals(True)
-    combo.setCurrentIndex(combo.findData(UsageMode.TEAM.value))
-    combo.blockSignals(False)
-    dialog._sync_minimal_dir_visibility()
-    assert dialog.minimal_dir_widget.isVisibleTo(dialog) is False
-
-    combo.blockSignals(True)
-    combo.setCurrentIndex(combo.findData(UsageMode.MINIMAL.value))
-    combo.blockSignals(False)
-    dialog._sync_minimal_dir_visibility()
-    assert dialog.minimal_dir_widget.isVisibleTo(dialog) is True
-    dialog.close()
-
-
-def test_settings_dialog_minimal_dir_shows_and_clears_path(monkeypatch, tmp_path):
-    """保存目录设置项显示已保存路径，清除后回到未设置提示。"""
-    from DITWorkstation.App import config
-    from DITWorkstation.App.feature_flags import set_minimal_import_target_dir
-    from DITWorkstation.Utils import common
-
-    monkeypatch.setattr(
-        common, "_get_settings_path", lambda: tmp_path / "settings.json"
-    )
-    monkeypatch.setattr(config, "usage_mode", "minimal")
-    monkeypatch.setattr(config, "minimal_import_target_dir", "")
-
-    dialog = SettingsDialog()
-    try:
-        assert "未设置" in dialog.minimal_dir_label.text()
-
-        target = tmp_path / "minimal_out"
-        set_minimal_import_target_dir(target)
-        dialog._refresh_minimal_dir_label()
-        assert str(target) in dialog.minimal_dir_label.text()
-
-        set_minimal_import_target_dir("")
-        dialog._refresh_minimal_dir_label()
-        assert "未设置" in dialog.minimal_dir_label.text()
-    finally:
-        dialog.close()
-
-
-def test_settings_dialog_hides_backup_groups_in_minimal_mode(monkeypatch):
-    """极简模式隐藏备份/完整性等被禁用模块的设置分组。"""
-    from DITWorkstation.App import config
-
-    monkeypatch.setattr(config, "usage_mode", "minimal")
-    dialog = SettingsDialog()
-    try:
-        groups = {g.title(): g for g in dialog.findChildren(QGroupBox)}
-        assert groups["📦 备份默认选项"].isVisibleTo(dialog) is False
-        assert groups["🛡 完整性校验"].isVisibleTo(dialog) is False
-        # 使用场景分组必须保留：极简模式唯一的切换出口
-        assert groups["🧭 使用场景"].isVisibleTo(dialog) is True
-    finally:
-        dialog.close()

@@ -159,20 +159,6 @@ class BackupJob:
 
 
 @dataclass
-class RenameRule:
-    """重命名规则"""
-
-    pattern: str = "{scene}_{shot}_{take}_{original}"
-    scene: str = ""
-    shot: str = ""
-    take: str = ""
-    prefix: str = ""
-    suffix: str = ""
-    start_number: int = 1
-    padding: int = 3  # 序号位数
-
-
-@dataclass
 class MediaMetadata:
     """素材元数据"""
 
