@@ -133,7 +133,8 @@ jobs:
   build-macos:
     name: 构建 macOS (.app / .dmg)
     needs: test
-    runs-on: macos-latest
+    # 固定 arm64 镜像，避免 macos-latest 指向 macos-26-arm64 时长期排队拿不到 runner
+    runs-on: macos-15
     env:
       # 可选签名/公证密钥（未配置时跳过签名步骤，产物为 adhoc 签名）
       MACOS_SIGN_CERT_P12: ${{ secrets.MACOS_SIGN_CERT_P12 }}
