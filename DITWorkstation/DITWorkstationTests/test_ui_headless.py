@@ -1510,7 +1510,7 @@ def test_personal_mode_keeps_workspace_project_structure(tmp_dir, monkeypatch):
 
 
 def test_main_window_menu_roles_and_quit_action(tmp_dir, monkeypatch):
-    """macOS 原生菜单角色：设置/关于/退出由 Qt MenuRole 归位。"""
+    """macOS 原生菜单角色：设置留在设置菜单栏，关于/退出由 MenuRole 归位。"""
     window = _build_main_window(tmp_dir, monkeypatch, "team")
     try:
         settings_action = next(
@@ -1519,7 +1519,8 @@ def test_main_window_menu_roles_and_quit_action(tmp_dir, monkeypatch):
         about_action = next(
             a for a in window.findChildren(QAction) if a.text() == "关于 DIT 工作站"
         )
-        assert settings_action.menuRole() == QAction.MenuRole.PreferencesRole
+        assert settings_action.menuRole() == QAction.MenuRole.NoRole
+        assert settings_action in window.settings_menu.actions()
         assert about_action.menuRole() == QAction.MenuRole.AboutRole
         assert hasattr(window, "quit_action")
         assert window.quit_action.menuRole() == QAction.MenuRole.QuitRole

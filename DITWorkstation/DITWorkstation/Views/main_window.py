@@ -471,9 +471,11 @@ class MainWindow(QMainWindow):
 
         # 设置菜单
         settings_menu = menubar.addMenu("设置(&S)")
+        self.settings_menu = settings_menu
         settings_action = settings_menu.addAction("设置…")
         settings_action.setShortcut(QKeySequence.StandardKey.Preferences)
-        settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
+        # 保持「设置…」留在设置菜单栏（NoRole 防止 macOS 自动移入应用菜单）
+        settings_action.setMenuRole(QAction.MenuRole.NoRole)
         settings_action.setToolTip("缩略图缓存清理、最近路径管理与数据目录信息")
         settings_action.triggered.connect(self._show_settings)
 
