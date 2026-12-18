@@ -194,6 +194,62 @@ class TestChecksumService(unittest.TestCase):
         with open(self.test_file, "rb") as a, open(dest, "rb") as b:
             self.assertEqual(a.read(), b.read())
 
+    def test_copy_file_fans_out_to_targets_with_one_source_checksum(self):
+        targets = [
+            str(Path(self.temp_dir) / "target-a.bin"),
+            str(Path(self.temp_dir) / "target-b.bin"),
+        ]
+        progress_targets = set()
+
+        checksum, errors = self.service.copy_file_with_checksum_to_targets(
+            self.test_file,
+            targets,
+            progress_callback=lambda destination, _progress: progress_targets.add(
+                destination
+            ),
+        )
+
+        self.assertEqual(errors, dict.fromkeys(targets))
+        self.assertEqual(progress_targets, set(targets))
+        self.assertEqual(
+            checksum.hash_value,
+            self.service.compute_file_checksum_fresh(self.test_file).hash_value,
+        )
+        for target in targets:
+            self.assertEqual(Path(target).read_bytes(), Path(self.test_file).read_bytes())
+
+    def test_fanout_rejects_source_mutation_during_transfer(self):
+        source = Path(self.temp_dir) / "changing.bin"
+        source.write_bytes(b"A" * 200_000)
+        target = str(Path(self.temp_dir) / "changing-copy.bin")
+        changed = False
+
+        def mutate_source(_destination, _progress):
+            nonlocal changed
+            if not changed:
+                changed = True
+                source.write_bytes(b"B" * 200_000)
+
+        with self.assertRaisesRegex(OSError, "源文件在传输期间发生变化"):
+            self.service.copy_file_with_checksum_to_targets(
+                str(source), [target], progress_callback=mutate_source
+            )
+
+    def test_verify_files_batch_parallel_results_keep_input_order(self):
+        pairs = []
+        for index in range(5):
+            source = Path(self.temp_dir) / f"source-{index}.bin"
+            target = Path(self.temp_dir) / f"target-{index}.bin"
+            source.write_bytes(f"payload-{index}".encode())
+            target.write_bytes(f"payload-{index}".encode())
+            pairs.append((str(source), str(target)))
+        Path(pairs[3][1]).write_bytes(b"corrupt")
+
+        results = self.service.verify_files_batch(pairs)
+
+        self.assertEqual([item["source"] for item in results], [p[0] for p in pairs])
+        self.assertEqual([item["verified"] for item in results], [True, True, True, False, True])
+
     def test_persistent_cache_survives_service_restart_and_invalidates(self):
         """持久化缓存可跨服务实例复用，文件变化后必须重新计算。"""
         db_path = Path(self.temp_dir) / "checksum-cache.db"

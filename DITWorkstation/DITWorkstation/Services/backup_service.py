@@ -12,6 +12,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from glob import escape
+from itertools import islice
 from pathlib import Path
 
 from DITWorkstation.App import config
@@ -85,6 +86,9 @@ class BackupService:
                     "name": source.name,
                     "relative": source.name,
                     "mtime_ns": stat.st_mtime_ns,
+                    "source_dev": stat.st_dev,
+                    "source_ino": stat.st_ino,
+                    "source_ctime_ns": stat.st_ctime_ns,
                 }
             )
         else:
@@ -97,6 +101,9 @@ class BackupService:
                         "name": item.name,
                         "relative": item.relative_to(source).as_posix(),
                         "mtime_ns": stat.st_mtime_ns,
+                        "source_dev": stat.st_dev,
+                        "source_ino": stat.st_ino,
+                        "source_ctime_ns": stat.st_ctime_ns,
                     }
                 )
         seen: set[str] = set()
@@ -158,10 +165,11 @@ class BackupService:
         source_path: str,
         target_paths: list[str],
         algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
+        file_snapshot: list[dict] | None = None,
     ) -> BackupJob:
         """创建备份作业"""
         job_id = str(uuid.uuid4())
-        files = self.scan_source(source_path)
+        files = file_snapshot if file_snapshot is not None else self.scan_source(source_path)
         total_bytes = sum(f["size"] for f in files)
 
         targets = []
@@ -403,11 +411,6 @@ class BackupService:
 
         self._set_cancelled(False)
 
-        assets = (
-            asset
-            for asset in self.db_service.iter_project_assets(project_id)
-            if asset.backup_locations
-        )
         jobs = self.db_service.get_backup_jobs(project_id)
 
         # 目标目录 -> 备份作业源根 映射，用于推导目标文件相对路径
@@ -432,32 +435,33 @@ class BackupService:
             "unhashable": 0,
             "errors": [],
         }
-        total = sum(
-            1
-            for asset in self.db_service.iter_project_assets(project_id)
-            if asset.backup_locations
-        )
-        for i, asset in enumerate(assets):
-            if cancel_check and cancel_check():
-                break
-            if progress_callback:
-                progress_callback(i, total, f"校验: {asset.file_name}")
 
+        def verify_asset(asset) -> dict:
+            item_stats = {
+                "checked": 0,
+                "matched": 0,
+                "missing": 0,
+                "mismatch": 0,
+                "unhashable": 0,
+                "errors": [],
+            }
             for loc in asset.backup_locations:
+                if cancel_check and cancel_check():
+                    break
                 dest = self._backup_dest_for_asset(
                     asset, loc, loc_to_source, loc_to_snapshots
                 )
-                stats["checked"] += 1
+                item_stats["checked"] += 1
                 if dest is None:
-                    stats["missing"] += 1
+                    item_stats["missing"] += 1
                     continue
 
                 dest_path = Path(dest)
                 if not dest_path.exists():
-                    stats["missing"] += 1
+                    item_stats["missing"] += 1
                     continue
                 if not asset.checksum_value:
-                    stats["unhashable"] += 1
+                    item_stats["unhashable"] += 1
                     continue
 
                 try:
@@ -465,19 +469,50 @@ class BackupService:
                 except ValueError:
                     algo = ChecksumAlgorithm.XXHASH64
                 try:
-                    cached = self.checksum_service.compute_file_checksum_fresh(
+                    actual = self.checksum_service.compute_file_checksum_fresh(
                         str(dest_path), algo, cancel_check=cancel_check
                     )
                 except InterruptedError:
                     break
                 except (OSError, ValueError) as e:
-                    stats["errors"].append(f"{asset.file_name}: {e}")
+                    item_stats["errors"].append(f"{asset.file_name}: {e}")
                     continue
 
-                if cached.hash_value == asset.checksum_value:
-                    stats["matched"] += 1
+                if actual.hash_value == asset.checksum_value:
+                    item_stats["matched"] += 1
                 else:
-                    stats["mismatch"] += 1
+                    item_stats["mismatch"] += 1
+            return item_stats
+
+        total = sum(
+            1
+            for asset in self.db_service.iter_project_assets(project_id)
+            if asset.backup_locations
+        )
+        assets = iter(
+            asset
+            for asset in self.db_service.iter_project_assets(project_id)
+            if asset.backup_locations
+        )
+        worker_count = min(4, max(1, total))
+        batch_size = worker_count * 2
+        processed = 0
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            batch = list(islice(assets, batch_size))
+            while batch:
+                futures = {executor.submit(verify_asset, asset): asset for asset in batch}
+                for future in as_completed(futures):
+                    asset = futures[future]
+                    item_stats = future.result()
+                    for key in ("checked", "matched", "missing", "mismatch", "unhashable"):
+                        stats[key] += item_stats[key]
+                    stats["errors"].extend(item_stats["errors"])
+                    processed += 1
+                    if progress_callback:
+                        progress_callback(processed, total, f"校验: {asset.file_name}")
+                if cancel_check and cancel_check():
+                    break
+                batch = list(islice(assets, batch_size))
 
         if progress_callback:
             progress_callback(total, total, "完成")
@@ -585,42 +620,22 @@ class BackupService:
             ]
             target.failed_files = []
             target.status = CopyStatus.PENDING
+            target.verified = True
             target.error_message = ""
         self._persist_snapshot(job, project_id)
 
-        with self._executor_lock:
-            if self._executor:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-            self._executor = ThreadPoolExecutor(max_workers=target_count)
-
-        futures = {}
-        for target in job.targets:
-            future = self._executor.submit(
-                self._copy_to_target,
-                source,
-                files,
-                target,
-                job.algorithm,
-                progress_callback,
-                file_completed_callback,
-                verify,
-                lambda: self._persist_snapshot(job, project_id),
-            )
-            futures[future] = target
-
-        for future in as_completed(futures):
-            target = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                target.status = CopyStatus.FAILED
-                target.error_message = str(e)
-                logger.error(f"备份目标失败 {target.path}: {e}")
-
-        with self._executor_lock:
-            if self._executor:
-                self._executor.shutdown(wait=False)
-                self._executor = None
+        persist_callback = self._throttled_persist_callback(job, project_id)
+        progress_callback = self._throttled_progress_callback(progress_callback)
+        self._copy_to_targets_single_read(
+            source,
+            files,
+            job.targets,
+            job.algorithm,
+            progress_callback,
+            file_completed_callback,
+            verify,
+            persist_callback,
+        )
 
         # 源卡复读校验（可选）：所有目标完成后重读源文件比对哈希，
         # 检测拷贝间隔内源介质内容变化（劣化/坏块）。
@@ -737,6 +752,8 @@ class BackupService:
                         failed_by_target.get(t["path"], t.get("failed_files", []))
                     ),
                     pending_files=list(t.get("pending_files", [])),
+                    copy_states=dict(t.get("copy_states", {})),
+                    copy_identities=dict(t.get("copy_identities", {})),
                 )
             )
         job.__dict__["_files_cache"] = list(raw.get("file_snapshots", []))
@@ -787,12 +804,9 @@ class BackupService:
             job.__dict__["_files_cache"] = files
         file_by_rel = {f.get("relative"): f for f in files if f.get("relative")}
 
-        with self._executor_lock:
-            if self._executor:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-            self._executor = ThreadPoolExecutor(max_workers=len(retry_targets))
-
-        futures = {}
+        persist_callback = self._throttled_persist_callback(job, project_id)
+        files_to_retry: dict[str, dict] = {}
+        active_targets = []
         for target in retry_targets:
             # 重置目标状态；total_files/total_bytes 保留历史值用于统计
             target.status = CopyStatus.COPYING
@@ -807,6 +821,15 @@ class BackupService:
                     if stat.st_size != item.get("size") or (
                         item.get("mtime_ns") is not None
                         and stat.st_mtime_ns != item["mtime_ns"]
+                    ) or (
+                        item.get("source_dev") is not None
+                        and stat.st_dev != item["source_dev"]
+                    ) or (
+                        item.get("source_ino") is not None
+                        and stat.st_ino != item["source_ino"]
+                    ) or (
+                        item.get("source_ctime_ns") is not None
+                        and stat.st_ctime_ns != item["source_ctime_ns"]
                     ):
                         missing.append(relative)
                         continue
@@ -829,46 +852,468 @@ class BackupService:
                 if missing:
                     target.status = CopyStatus.FAILED
                 continue
-            future = self._executor.submit(
-                self._copy_to_target,
+            active_targets.append(target)
+            for item in failed_files:
+                files_to_retry[item.get("relative", Path(item["path"]).name)] = item
+
+        if active_targets and files_to_retry:
+            progress_callback = self._throttled_progress_callback(progress_callback)
+            self._copy_to_targets_single_read(
                 Path(job.source_path),
-                failed_files,
-                target,
+                list(files_to_retry.values()),
+                active_targets,
                 job.algorithm,
                 progress_callback,
                 file_completed_callback,
                 verify,
-                lambda: self._persist_snapshot(job, project_id),
+                persist_callback,
             )
-            futures[future] = target
-
-        for future in as_completed(futures):
-            target = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                target.status = CopyStatus.FAILED
-                target.error_message = str(e)
-                logger.error(f"重试目标失败 {target.path}: {e}")
-
-        with self._executor_lock:
-            if self._executor:
-                self._executor.shutdown(wait=False)
-                self._executor = None
 
         return self._finalize_and_persist(
             job, files, project_id, operation_event="备份重试"
         )
 
-    def _persist_snapshot(self, job: BackupJob, project_id: str | None):
-        """持久化运行中任务快照；失败不阻断文件拷贝。"""
+    def _persist_snapshot(
+        self,
+        job: BackupJob,
+        project_id: str | None,
+        progress_updates: list[dict] | None = None,
+        *,
+        force: bool = False,
+    ):
+        """持久化作业或只增量写入本批副本状态。"""
         if self.db_service is None:
             return
         try:
             with self._persist_lock:
-                self.db_service.save_backup_job(job, project_id=project_id)
+                if progress_updates is not None and hasattr(
+                    self.db_service, "save_backup_progress"
+                ):
+                    self.db_service.save_backup_progress(
+                        job, project_id, progress_updates, force=force
+                    )
+                else:
+                    self.db_service.save_backup_job(job, project_id=project_id)
         except Exception as exc:
             logger.error(f"备份运行快照持久化失败（不影响文件备份）: {exc}")
+
+    def _throttled_persist_callback(
+        self,
+        job: BackupJob,
+        project_id: str | None,
+        *,
+        max_interval: float = 0.25,
+        batch_size: int = 256,
+    ) -> Callable[..., None]:
+        """合并运行中快照写入，避免每个文件都序列化整个作业。"""
+        state_lock = threading.Lock()
+        last_persist = time.monotonic()
+
+        pending_updates: list[dict] = []
+
+        def persist_if_due(update: dict | None = None) -> None:
+            nonlocal last_persist
+            with state_lock:
+                if update is not None:
+                    pending_updates.append(update)
+                now = time.monotonic()
+                if (
+                    len(pending_updates) < max(1, batch_size)
+                    and now - last_persist < max_interval
+                ):
+                    return
+                updates = list(pending_updates)
+                pending_updates.clear()
+                last_persist = now
+            self._persist_snapshot(job, project_id, updates, force=True)
+
+        return persist_if_due
+
+    @staticmethod
+    def _throttled_progress_callback(
+        callback: Callable | None, interval: float = 0.2
+    ) -> Callable | None:
+        """将 UI 进度通知限制到每目标每秒约五次。"""
+        if callback is None:
+            return None
+        state_lock = threading.Lock()
+        last_emitted: dict[str, float] = {}
+
+        def emit(target_path: str, progress: float, message: str) -> None:
+            now = time.monotonic()
+            with state_lock:
+                previous = last_emitted.get(target_path)
+                if (
+                    progress < 1.0
+                    and previous is not None
+                    and now - previous < interval
+                ):
+                    return
+                last_emitted[target_path] = now
+            callback(target_path, progress, message)
+
+        return emit
+
+    def _copy_to_targets_single_read(
+        self,
+        source: Path,
+        files: list[dict],
+        targets: list[BackupTarget],
+        algorithm: ChecksumAlgorithm,
+        progress_callback: Callable | None,
+        file_completed_callback: Callable | None,
+        verify: bool | None,
+        persist_callback: Callable[..., None] | None,
+    ) -> None:
+        """单次顺序读取源文件，将数据分发至各目标临时文件。"""
+        if verify is None:
+            verify = config.verify_after_copy
+        source_resolved = source.resolve()
+        roots: dict[str, Path] = {}
+        failed: dict[str, list[str]] = {
+            target.path: list(target.failed_files) for target in targets
+        }
+        failure_reasons: dict[str, list[str]] = {
+            target.path: ([target.error_message] if target.error_message else [])
+            for target in targets
+        }
+
+        def fail(target: BackupTarget, relative: str, reason: str) -> None:
+            failed[target.path].append(relative)
+            failure_reasons[target.path].append(f"{relative}: {reason}")
+            target.verified = False
+            target.copy_states[relative] = "failed"
+            if relative in target.pending_files:
+                target.pending_files.remove(relative)
+            if persist_callback:
+                persist_callback(
+                    {
+                        "target_path": target.path,
+                        "relative_path": relative,
+                        "state": "failed",
+                        "error": reason,
+                    }
+                )
+
+        for target in targets:
+            try:
+                root = local_path(target.path)
+                if root.resolve().is_relative_to(source_resolved):
+                    raise ValueError("目标不能位于源目录中")
+                root.mkdir(parents=True, exist_ok=True)
+                roots[target.path] = root
+                target.status = CopyStatus.COPYING
+            except (OSError, ValueError) as exc:
+                target.status = CopyStatus.FAILED
+                target.verified = False
+                target.error_message = f"无法创建目标目录: {exc}"
+                failed[target.path] = [
+                    item.get("relative", Path(item["path"]).name) for item in files
+                ]
+                failure_reasons[target.path] = [str(exc)]
+                if persist_callback:
+                    for item in files:
+                        relative = item.get("relative", Path(item["path"]).name)
+                        target.copy_states[relative] = "failed"
+                        persist_callback(
+                            {
+                                "target_path": target.path,
+                                "relative_path": relative,
+                                "state": "failed",
+                                "error": str(exc),
+                            }
+                        )
+
+        for index, file_info in enumerate(files):
+            if self._is_cancelled():
+                for target in targets:
+                    if target.status == CopyStatus.COPYING:
+                        target.status = CopyStatus.CANCELLED
+                        target.verified = False
+                return
+
+            source_file = Path(file_info["path"])
+            relative = file_info.get("relative", source_file.name)
+            staging: dict[str, tuple[Path, Path, bool]] = {}
+            for target in targets:
+                root = roots.get(target.path)
+                if root is None or relative not in target.pending_files:
+                    continue
+                try:
+                    destination = contained_path(root, relative)
+                    if destination.is_symlink() or (
+                        destination.exists() and destination.samefile(source_file)
+                    ):
+                        raise ValueError(f"目标为链接或与源文件相同: {relative}")
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    existing_matches_size = (
+                        destination.is_file()
+                        and destination.stat().st_size == file_info["size"]
+                    )
+                    with tempfile.NamedTemporaryFile(
+                        dir=destination.parent, prefix=".dit-", delete=False
+                    ) as temp_file:
+                        staging[target.path] = (
+                            Path(temp_file.name),
+                            destination,
+                            existing_matches_size,
+                        )
+                    if persist_callback:
+                        target.copy_states[relative] = "writing"
+                        persist_callback(
+                            {
+                                "target_path": target.path,
+                                "relative_path": relative,
+                                "state": "writing",
+                                "stage_path": str(staging[target.path][0]),
+                            }
+                        )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    fail(target, relative, str(exc))
+
+            if not staging:
+                continue
+            started = time.monotonic()
+            stage_to_target = {str(pair[0]): path for path, pair in staging.items()}
+
+            def report_transfer_progress(
+                stage_path: str,
+                fraction: float,
+                mapping=stage_to_target,
+                current=index,
+                file_name=source_file.name,
+                relative_path=relative,
+                file_size=int(file_info["size"]),
+            ) -> None:
+                target_path = mapping[stage_path]
+                if persist_callback:
+                    persist_callback(
+                        {
+                            "target_path": target_path,
+                            "relative_path": relative_path,
+                            "state": "writing",
+                            "stage_path": stage_path,
+                            "bytes_written": int(file_size * fraction),
+                        }
+                    )
+                self._report_progress(
+                    progress_callback,
+                    target_path,
+                    (current + fraction) / max(1, len(files)),
+                    f"拷贝: {file_name}",
+                )
+
+            try:
+                checksum, write_errors = (
+                    self.checksum_service.copy_file_with_checksum_to_targets(
+                        str(source_file),
+                        list(stage_to_target),
+                        algorithm,
+                        progress_callback=report_transfer_progress,
+                        cancel_check=self._is_cancelled,
+                        queue_depth=max(
+                            1,
+                            min(
+                                4,
+                                (512 * 1024**2)
+                                // max(
+                                    1,
+                                    self.checksum_service.buffer_size
+                                    * len(stage_to_target),
+                                ),
+                            ),
+                        ),
+                    )
+                )
+                file_info["checksum"] = checksum.hash_value
+                if persist_callback:
+                    for target_path, (staged, _destination, _exists) in staging.items():
+                        if write_errors.get(str(staged)) is not None:
+                            continue
+                        targets_by_path = {item.path: item for item in targets}
+                        targets_by_path[target_path].copy_states[relative] = "written"
+                        persist_callback(
+                            {
+                                "target_path": target_path,
+                                "relative_path": relative,
+                                "state": "written",
+                                "stage_path": str(staged),
+                                "bytes_written": file_info["size"],
+                                "checksum": checksum.hash_value,
+                            }
+                        )
+            except InterruptedError:
+                for target in targets:
+                    if target.status == CopyStatus.COPYING:
+                        target.status = CopyStatus.CANCELLED
+                        target.verified = False
+                for staged, _destination, _existing in staging.values():
+                    staged.unlink(missing_ok=True)
+                return
+            except Exception as exc:
+                checksum = None
+                write_errors = dict.fromkeys(stage_to_target, str(exc))
+
+            stage_verified: dict[str, bool] = {}
+            existing_verified: dict[str, bool] = {}
+            if verify and checksum is not None:
+                with ThreadPoolExecutor(max_workers=min(4, len(staging))) as executor:
+                    future_checks = {}
+                    for target_path, (staged, destination, exists) in staging.items():
+                        if write_errors.get(str(staged)) is not None:
+                            continue
+                        future = executor.submit(
+                            self.checksum_service.verify_file,
+                            str(staged),
+                            checksum.hash_value,
+                            algorithm,
+                            cancel_check=self._is_cancelled,
+                        )
+                        future_checks[future] = (target_path, "staging")
+                        if exists:
+                            existing_future = executor.submit(
+                                self.checksum_service.verify_file,
+                                str(destination),
+                                checksum.hash_value,
+                                algorithm,
+                                cancel_check=self._is_cancelled,
+                            )
+                            future_checks[existing_future] = (target_path, "existing")
+                    for future in as_completed(future_checks):
+                        target_path, kind = future_checks[future]
+                        try:
+                            verified = future.result()
+                        except (OSError, ValueError, InterruptedError):
+                            verified = False
+                        if kind == "staging":
+                            stage_verified[target_path] = verified
+                        else:
+                            existing_verified[target_path] = verified
+
+            for target_path, (staged, destination, exists) in staging.items():
+                target = next(item for item in targets if item.path == target_path)
+                reason = write_errors.get(str(staged))
+                if reason is None and verify:
+                    if self._is_cancelled():
+                        reason = "备份已取消"
+                    elif not existing_verified.get(target_path, False) and not stage_verified.get(
+                        target_path, False
+                    ):
+                        reason = f"校验和验证失败: {source_file.name}"
+                    elif persist_callback:
+                        target.copy_states[relative] = "verified"
+                        persist_callback(
+                            {
+                                "target_path": target_path,
+                                "relative_path": relative,
+                                "state": "verified",
+                                "stage_path": str(staged),
+                                "bytes_written": file_info["size"],
+                                "checksum": checksum.hash_value if checksum else "",
+                            }
+                        )
+                elif reason is None:
+                    target.verified = False
+
+                try:
+                    if reason is not None:
+                        raise OSError(reason)
+                    verified_existing = verify and existing_verified.get(
+                        target_path, False
+                    )
+                    if verified_existing:
+                        current = destination.stat()
+                        expected_identity = target.copy_identities.get(relative, {})
+                        if expected_identity and any(
+                            current_value != expected_identity.get(name)
+                            for name, current_value in (
+                                ("st_dev", current.st_dev),
+                                ("st_ino", current.st_ino),
+                                ("st_size", current.st_size),
+                                ("st_mtime_ns", current.st_mtime_ns),
+                                ("st_ctime_ns", current.st_ctime_ns),
+                            )
+                        ):
+                            verified_existing = False
+                    if not verified_existing:
+                        staged.replace(destination)
+                    else:
+                        staged.unlink(missing_ok=True)
+                    if not verified_existing and os.name != "nt":
+                        try:
+                            directory_fd = os.open(destination.parent, os.O_RDONLY)
+                            try:
+                                os.fsync(directory_fd)
+                            finally:
+                                os.close(directory_fd)
+                        except OSError as exc:
+                            logger.warning(
+                                f"目标目录持久化能力不可用: {destination.parent}: {exc}"
+                            )
+                    target.completed_files += 1
+                    target.copied_bytes += file_info["size"]
+                    copy_state = "committed" if verify else "unverified"
+                    target.copy_states[relative] = copy_state
+                    destination_stat = destination.stat()
+                    target.copy_identities[relative] = {
+                        "st_dev": destination_stat.st_dev,
+                        "st_ino": destination_stat.st_ino,
+                        "st_size": destination_stat.st_size,
+                        "st_mtime_ns": destination_stat.st_mtime_ns,
+                        "st_ctime_ns": destination_stat.st_ctime_ns,
+                    }
+                    if relative in target.pending_files:
+                        target.pending_files.remove(relative)
+                    if persist_callback:
+                        persist_callback(
+                            {
+                                "target_path": target.path,
+                                "relative_path": relative,
+                                "state": copy_state,
+                                "stage_path": "",
+                                "bytes_written": file_info["size"],
+                                "checksum": checksum.hash_value if checksum else "",
+                                "destination_dev": destination_stat.st_dev,
+                                "destination_ino": destination_stat.st_ino,
+                                "destination_size": destination_stat.st_size,
+                                "destination_mtime_ns": destination_stat.st_mtime_ns,
+                                "destination_ctime_ns": destination_stat.st_ctime_ns,
+                            }
+                        )
+                    if file_completed_callback:
+                        elapsed = max(time.monotonic() - started, 1e-9)
+                        file_completed_callback(
+                            target.path,
+                            CopyTask(
+                                source_path=str(source_file),
+                                dest_path=str(destination),
+                                file_size=file_info["size"],
+                                status=CopyStatus.COMPLETED,
+                                progress=1.0,
+                                source_checksum=checksum.hash_value if checksum else "",
+                                speed_mbps=calculate_speed(elapsed, file_info["size"]),
+                            ),
+                        )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    fail(target, relative, str(exc))
+                finally:
+                    staged.unlink(missing_ok=True)
+
+        for target in targets:
+            target.failed_files = list(dict.fromkeys(failed[target.path]))
+            if target.status == CopyStatus.CANCELLED:
+                continue
+            if target.failed_files:
+                target.status = CopyStatus.FAILED
+                target.verified = False
+                target.error_message = "；".join(failure_reasons[target.path][:20])
+            else:
+                target.status = CopyStatus.COMPLETED
+                committed = sum(
+                    state == "committed" for state in target.copy_states.values()
+                )
+                target.verified = committed == target.total_files
+                self._report_progress(progress_callback, target.path, 1.0, "完成")
 
     def _finalize_and_persist(
         self,
@@ -914,6 +1359,13 @@ class BackupService:
                         self.db_service.add_backup_location_to_assets(
                             file_paths, t.path, project_id=project_id
                         )
+                if hasattr(self.db_service, "commit_backup_manifest"):
+                    strict_ready = self.db_service.commit_backup_manifest(job.job_id)
+                    job.__dict__["strict_ready"] = strict_ready
+                    if not strict_ready:
+                        logger.warning(
+                            f"备份作业未满足严格交付条件: {job.job_id}"
+                        )
                 # 操作审计：记录备份结果（失败不影响备份本身）
                 self.db_service.record_operation(
                     operation_event,
@@ -925,6 +1377,9 @@ class BackupService:
                 logger.error(
                     f"备份结果回写 DB 失败（不影响文件备份）: {e}", exc_info=True
                 )
+                job.__dict__["strict_ready"] = False
+        else:
+            job.__dict__["strict_ready"] = False
 
         return job
 
@@ -954,6 +1409,7 @@ class BackupService:
             target_path.mkdir(parents=True, exist_ok=True)
         except (ValueError, OSError) as e:
             target.status = CopyStatus.FAILED
+            target.verified = False
             target.error_message = f"无法创建目标目录: {e}"
             return
         target.status = CopyStatus.COPYING
@@ -964,6 +1420,7 @@ class BackupService:
         for i, file_info in enumerate(files):
             if self._is_cancelled():
                 target.status = CopyStatus.CANCELLED
+                target.verified = False
                 return
 
             src_file = Path(file_info["path"])
@@ -978,6 +1435,7 @@ class BackupService:
                     raise ValueError(f"目标为链接或与源文件相同: {relative}")
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
             except (OSError, ValueError, RuntimeError) as e:
+                target.verified = False
                 failed_files.append(relative)
                 failed_errors[relative] = f"无法创建目录: {e}"
                 if relative in target.pending_files:
@@ -998,6 +1456,7 @@ class BackupService:
                     # 增量作业已用上一份快照确认源文件未变化；这里只确认目标仍
                     # 存在且大小一致，避免每次重复备份都重新读取源/目标计算哈希。
                     if file_info.get("unchanged"):
+                        target.verified = False
                         target.completed_files += 1
                         target.copied_bytes += file_info["size"]
                         if relative in target.pending_files:
@@ -1050,6 +1509,7 @@ class BackupService:
                             continue
                     except InterruptedError:
                         target.status = CopyStatus.CANCELLED
+                        target.verified = False
                         return
                     except Exception as e:
                         logger.warning(f"断点校验失败，重新拷贝 {src_file.name}: {e}")
@@ -1092,11 +1552,22 @@ class BackupService:
                     )
                     if not verified:
                         raise OSError(f"校验和验证失败: {src_file.name}")
+                else:
+                    target.verified = False
 
                 if self._is_cancelled():
                     raise InterruptedError("备份已取消")
                 staging.replace(dest_file)
                 staging = None
+                if os.name != "nt":
+                    try:
+                        directory_fd = os.open(dest_file.parent, os.O_RDONLY)
+                        try:
+                            os.fsync(directory_fd)
+                        finally:
+                            os.close(directory_fd)
+                    except OSError as exc:
+                        logger.warning(f"目标目录持久化能力不可用: {dest_file.parent}: {exc}")
                 target.completed_files += 1
                 target.copied_bytes += file_info["size"]
                 if relative in target.pending_files:
@@ -1122,8 +1593,10 @@ class BackupService:
             except InterruptedError:
                 # 用户取消：不记为失败文件
                 target.status = CopyStatus.CANCELLED
+                target.verified = False
                 return
             except Exception as e:
+                target.verified = False
                 failed_files.append(relative)
                 failed_errors[relative] = str(e)
                 if relative in target.pending_files:
@@ -1146,6 +1619,7 @@ class BackupService:
         if persist_callback:
             persist_callback()
         if failed_files:
+            target.verified = False
             target.status = CopyStatus.FAILED
             shown = "；".join(
                 f"{Path(r).name}: {failed_errors.get(r, '')}" for r in failed_files[:20]
@@ -1156,7 +1630,6 @@ class BackupService:
             logger.error(f"备份目标部分失败 {target.path}: {len(failed_files)} 个文件")
             return
         target.status = CopyStatus.COMPLETED
-        target.verified = True
         self._report_progress(progress_callback, target.path, 1.0, "完成")
 
     def _report_progress(

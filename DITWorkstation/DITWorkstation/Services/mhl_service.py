@@ -15,9 +15,12 @@
 """
 
 import getpass
+import os
 import socket
+import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -173,7 +176,30 @@ def write_mhl_to_folder(mhl_xml: str, target_dir: Path, source_name: str) -> Pat
     mhl_dir.mkdir(parents=True, exist_ok=True)
     generation = next_mhl_generation(mhl_dir.parent, source_name)
     mhl_path = mhl_dir / f"{source_name}-{generation:04d}-ascmhl.xml"
-    mhl_path.write_text(mhl_xml, encoding="utf-8")
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=mhl_dir,
+            prefix=".dit-mhl-",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(mhl_xml)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, mhl_path)
+        if os.name != "nt":
+            directory_fd = os.open(mhl_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    except Exception:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
     logger.info(f"ASC MHL 清单已写入: {mhl_path}")
     return mhl_path
 
@@ -288,77 +314,89 @@ def verify_against_mhl(
     root = Path(root_dir)
     result = MHLVerifyResult()
     total = len(entries)
+    root_resolved = root.resolve()
 
-    for idx, entry in enumerate(entries, start=1):
+    def verify_entry(entry: MHLFileEntry) -> dict:
         if cancel_check and cancel_check():
-            result.cancelled = True
-            break
-        if progress_callback:
-            progress_callback(idx - 1, total, f"校验: {entry.path}")
-
+            return {"path": entry.path, "status": "cancelled"}
         algorithm = ASC_TO_ALGORITHM.get(entry.hash_format)
         if algorithm is None:
-            result.skipped += 1
-            result.details.append(
-                {
-                    "path": entry.path,
-                    "status": "skipped",
-                    "reason": f"不支持的算法 {entry.hash_format}",
-                }
-            )
-            continue
+            return {
+                "path": entry.path,
+                "status": "skipped",
+                "reason": f"不支持的算法 {entry.hash_format}",
+            }
         try:
             relative_path = portable_relative_path(
                 unicodedata.normalize("NFC", entry.path)
             )
         except ValueError:
-            result.skipped += 1
-            result.details.append(
-                {
-                    "path": entry.path,
-                    "status": "skipped",
-                    "reason": "清单路径必须位于指定根目录内",
-                }
-            )
-            continue
-        root_resolved = root.resolve()
+            return {
+                "path": entry.path,
+                "status": "skipped",
+                "reason": "清单路径必须位于指定根目录内",
+            }
         found = _find_mhl_file(root_resolved, relative_path)
         if found is None:
-            result.missing += 1
-            result.details.append({"path": entry.path, "status": "missing"})
-            continue
+            return {"path": entry.path, "status": "missing"}
         if not found.is_relative_to(root_resolved):
-            result.skipped += 1
-            result.details.append(
-                {
-                    "path": entry.path,
-                    "status": "skipped",
-                    "reason": "清单路径解析后超出指定根目录",
-                }
-            )
-            continue
+            return {
+                "path": entry.path,
+                "status": "skipped",
+                "reason": "清单路径解析后超出指定根目录",
+            }
         if not found.is_file():
-            result.missing += 1
-            result.details.append({"path": entry.path, "status": "missing"})
-            continue
-        file_path = found
-
-        actual = checksum_service.compute_file_checksum_fresh(
-            str(file_path), algorithm, cancel_check=cancel_check
-        )
-        if actual.hash_value.lower() == entry.hash_value.lower():
-            result.verified += 1
-            result.details.append({"path": entry.path, "status": "verified"})
-        else:
-            result.mismatched += 1
-            result.details.append(
-                {
-                    "path": entry.path,
-                    "status": "mismatched",
-                    "expected": entry.hash_value,
-                    "actual": actual.hash_value,
-                }
+            return {"path": entry.path, "status": "missing"}
+        try:
+            actual = checksum_service.compute_file_checksum_fresh(
+                str(found), algorithm, cancel_check=cancel_check
             )
+        except InterruptedError:
+            return {"path": entry.path, "status": "cancelled"}
+        if actual.hash_value.lower() == entry.hash_value.lower():
+            return {"path": entry.path, "status": "verified"}
+        return {
+            "path": entry.path,
+            "status": "mismatched",
+            "expected": entry.hash_value,
+            "actual": actual.hash_value,
+        }
+
+    worker_count = min(4, max(1, total))
+    batch_size = worker_count * 2
+    processed = 0
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for start in range(0, total, batch_size):
+            if cancel_check and cancel_check():
+                result.cancelled = True
+                break
+            batch = entries[start : start + batch_size]
+            futures = [executor.submit(verify_entry, entry) for entry in batch]
+            batch_results: list[dict | None] = [None] * len(batch)
+            future_indexes = {future: offset for offset, future in enumerate(futures)}
+            for future in as_completed(futures):
+                batch_results[future_indexes[future]] = future.result()
+            for detail in batch_results:
+                if detail is None:
+                    continue
+                status = detail["status"]
+                if status == "cancelled":
+                    result.cancelled = True
+                    break
+                if status == "verified":
+                    result.verified += 1
+                elif status == "mismatched":
+                    result.mismatched += 1
+                elif status == "missing":
+                    result.missing += 1
+                else:
+                    result.skipped += 1
+                result.details.append(detail)
+                processed += 1
+                if progress_callback:
+                    progress_callback(processed, total, f"校验: {detail['path']}")
+            if result.cancelled:
+                break
 
     if progress_callback and not result.cancelled:
         progress_callback(total, total, "MHL 校验完成")

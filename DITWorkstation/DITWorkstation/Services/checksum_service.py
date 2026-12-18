@@ -1,15 +1,19 @@
 """校验和计算服务 - 支持MD5和XXHash64"""
 
 import hashlib
+import os
+import queue
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import xxhash
 
 from DITWorkstation.App import config
 from DITWorkstation.Models import ChecksumAlgorithm, FileChecksum
+from DITWorkstation.Services.transfer_coordinator import DEVICE_QUOTAS
 from DITWorkstation.Utils import logger
 
 
@@ -102,6 +106,22 @@ class ChecksumService:
                 )
             except Exception as exc:
                 logger.debug(f"写入持久化校验和缓存失败: {exc}")
+
+    def remember_checksum_for_path(
+        self, checksum: FileChecksum, file_path: str
+    ) -> FileChecksum:
+        """将已独立校验的内容摘要绑定到另一份同内容文件的身份。"""
+        path = Path(file_path)
+        stat = path.stat()
+        remembered = FileChecksum(
+            file_path=str(path),
+            algorithm=checksum.algorithm,
+            hash_value=checksum.hash_value,
+            file_size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+        )
+        self._remember(remembered)
+        return remembered
 
     def compute_file_checksum(
         self,
@@ -227,6 +247,19 @@ class ChecksumService:
         progress_callback: Callable[[float], None] | None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> str:
+        with DEVICE_QUOTAS.acquire([path], cancel_check=cancel_check):
+            return self._compute_hash_unlocked(
+                path, algorithm, file_size, progress_callback, cancel_check
+            )
+
+    def _compute_hash_unlocked(
+        self,
+        path: Path,
+        algorithm: ChecksumAlgorithm,
+        file_size: int,
+        progress_callback: Callable[[float], None] | None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> str:
         """内部哈希计算"""
         if algorithm == ChecksumAlgorithm.XXHASH64:
             hasher = xxhash.xxh64()
@@ -249,6 +282,21 @@ class ChecksumService:
         return hasher.hexdigest()
 
     def copy_file_with_checksum(
+        self,
+        src_path: str,
+        dest_path: str,
+        algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
+        progress_callback: Callable[[float], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> FileChecksum:
+        with DEVICE_QUOTAS.acquire(
+            [src_path, dest_path], cancel_check=cancel_check
+        ):
+            return self._copy_file_with_checksum_unlocked(
+                src_path, dest_path, algorithm, progress_callback, cancel_check
+            )
+
+    def _copy_file_with_checksum_unlocked(
         self,
         src_path: str,
         dest_path: str,
@@ -296,6 +344,8 @@ class ChecksumService:
                 bytes_read += len(chunk)
                 if progress_callback and file_size > 0:
                     progress_callback(bytes_read / file_size)
+            fdst.flush()
+            os.fsync(fdst.fileno())
 
         checksum = FileChecksum(
             file_path=str(src),
@@ -306,6 +356,157 @@ class ChecksumService:
         )
         self._remember(checksum)
         return checksum
+
+    def copy_file_with_checksum_to_targets(
+        self,
+        src_path: str,
+        destinations: list[str],
+        algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
+        progress_callback: Callable[[str, float], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        queue_depth: int = 4,
+    ) -> tuple[FileChecksum, dict[str, str | None]]:
+        with DEVICE_QUOTAS.acquire(
+            [src_path, *destinations], cancel_check=cancel_check
+        ):
+            return self._copy_file_with_checksum_to_targets_unlocked(
+                src_path,
+                destinations,
+                algorithm,
+                progress_callback,
+                cancel_check,
+                queue_depth,
+            )
+
+    def _copy_file_with_checksum_to_targets_unlocked(
+        self,
+        src_path: str,
+        destinations: list[str],
+        algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
+        progress_callback: Callable[[str, float], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        queue_depth: int = 4,
+    ) -> tuple[FileChecksum, dict[str, str | None]]:
+        """从源文件读取一次并向有界目标队列分发相同数据块。"""
+        source = Path(src_path)
+        if not source.is_file():
+            raise FileNotFoundError(f"文件不存在: {src_path}")
+        if algorithm == ChecksumAlgorithm.XXHASH64:
+            hasher = xxhash.xxh64()
+        else:
+            hasher = hashlib.md5()
+
+        target_queues = {
+            destination: queue.Queue[bytes | None](maxsize=max(1, queue_depth))
+            for destination in destinations
+        }
+        errors: dict[str, str | None] = dict.fromkeys(destinations)
+        error_lock = threading.Lock()
+
+        def write_target(destination: str, chunks: queue.Queue) -> None:
+            try:
+                with open(destination, "wb") as output:
+                    failed = False
+                    while True:
+                        chunk = chunks.get()
+                        if chunk is None:
+                            break
+                        if failed:
+                            continue
+                        try:
+                            view = memoryview(chunk)
+                            while view:
+                                written = output.write(view)
+                                if written is None or written <= 0:
+                                    raise OSError("目标文件写入未取得进展")
+                                view = view[written:]
+                        except OSError as exc:
+                            with error_lock:
+                                errors[destination] = str(exc)
+                            failed = True
+                    if not failed:
+                        output.flush()
+                        os.fsync(output.fileno())
+            except OSError as exc:
+                with error_lock:
+                    errors[destination] = str(exc)
+                while chunks.get() is not None:
+                    pass
+
+        workers = [
+            threading.Thread(
+                target=write_target,
+                args=(destination, target_queues[destination]),
+                name=f"dit-copy-{index}",
+                daemon=True,
+            )
+            for index, destination in enumerate(destinations)
+        ]
+        for worker in workers:
+            worker.start()
+
+        source_error: BaseException | None = None
+        bytes_read = 0
+        try:
+            with source.open("rb") as input_file:
+                before = os.fstat(input_file.fileno())
+                while True:
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("操作已取消")
+                    chunk = input_file.read(self.buffer_size)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    bytes_read += len(chunk)
+                    for destination, chunks in target_queues.items():
+                        while errors[destination] is None:
+                            if cancel_check and cancel_check():
+                                raise InterruptedError("操作已取消")
+                            try:
+                                chunks.put(chunk, timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                        if progress_callback:
+                            progress_callback(
+                                destination,
+                                min(1.0, bytes_read / before.st_size)
+                                if before.st_size
+                                else 1.0,
+                            )
+                after = os.fstat(input_file.fileno())
+            current = source.stat()
+            if (
+                bytes_read != before.st_size
+                or before.st_dev != after.st_dev
+                or before.st_ino != after.st_ino
+                or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+                or current.st_dev != before.st_dev
+                or current.st_ino != before.st_ino
+                or current.st_size != before.st_size
+                or current.st_mtime_ns != before.st_mtime_ns
+            ):
+                raise OSError(f"源文件在传输期间发生变化: {src_path}")
+        except BaseException as exc:
+            source_error = exc
+        finally:
+            for chunks in target_queues.values():
+                chunks.put(None)
+            for worker in workers:
+                worker.join()
+
+        if source_error is not None:
+            raise source_error
+        checksum = FileChecksum(
+            file_path=str(source),
+            algorithm=algorithm,
+            hash_value=hasher.hexdigest(),
+            file_size=bytes_read,
+            mtime_ns=before.st_mtime_ns,
+        )
+        self._remember(checksum)
+        return checksum, errors
 
     def verify_file(
         self,
@@ -356,40 +557,52 @@ class ChecksumService:
         Returns:
             验证结果列表 [{"source", "target", "verified", "error"}]
         """
-        results = []
         total = len(file_pairs)
 
-        for i, (source_path, target_path) in enumerate(file_pairs):
+        def verify_pair(index: int, source_path: str, target_path: str) -> tuple[int, dict]:
             try:
                 # 批量验证同样是完整性判定，必须绕过缓存读取真实内容
                 source_checksum = self._uncached_checksum(source_path, algorithm)
                 target_checksum = self._uncached_checksum(target_path, algorithm)
                 verified = source_checksum.hash_value == target_checksum.hash_value
-
-                results.append(
-                    {
-                        "source": source_path,
-                        "target": target_path,
-                        "verified": verified,
-                        "error": None,
-                    }
-                )
-
-                if progress_callback:
-                    progress_callback(i + 1, total, f"验证: {Path(source_path).name}")
-
+                return index, {
+                    "source": source_path,
+                    "target": target_path,
+                    "verified": verified,
+                    "error": None,
+                }
             except Exception as e:
-                results.append(
-                    {
-                        "source": source_path,
-                        "target": target_path,
-                        "verified": False,
-                        "error": str(e),
-                    }
-                )
                 logger.error(f"批量验证失败 {source_path} -> {target_path}: {e}")
+                return index, {
+                    "source": source_path,
+                    "target": target_path,
+                    "verified": False,
+                    "error": str(e),
+                }
 
-        return results
+        results: list[dict | None] = [None] * total
+        processed = 0
+        worker_count = min(4, max(1, total))
+        batch_size = worker_count * 2
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for start in range(0, total, batch_size):
+                batch = file_pairs[start : start + batch_size]
+                futures = {
+                    executor.submit(verify_pair, start + offset, source, target): source
+                    for offset, (source, target) in enumerate(batch)
+                }
+                for future in as_completed(futures):
+                    index, result = future.result()
+                    results[index] = result
+                    processed += 1
+                    if progress_callback:
+                        progress_callback(
+                            processed,
+                            total,
+                            f"验证: {Path(result['source']).name}",
+                        )
+
+        return [result for result in results if result is not None]
 
     def compute_string_checksum(
         self, data: str, algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64

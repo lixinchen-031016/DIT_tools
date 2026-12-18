@@ -1,11 +1,13 @@
 """媒体导入服务"""
 
 import json
+import os
 import shutil
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -319,36 +321,59 @@ class MediaImportService:
                     None,
                 )
 
-        pool = ThreadPoolExecutor(max_workers=max(1, config.max_import_workers))
+        worker_count = max(1, config.max_import_workers)
+        pending_limit = worker_count * 2
+        pool = ThreadPoolExecutor(max_workers=worker_count)
+        file_iterator = iter(file_paths)
+        futures = {}
+        processed = 0
+
+        def submit_until_full() -> None:
+            while len(futures) < pending_limit:
+                try:
+                    file_path = next(file_iterator)
+                except StopIteration:
+                    return
+                futures[pool.submit(_import_one, file_path)] = file_path
+
         try:
-            futures = {pool.submit(_import_one, fp): fp for fp in file_paths}
-            for processed, future in enumerate(as_completed(futures), start=1):
-                status, detail, asset = future.result()
-                details.append(detail)
-                if status == "imported":
-                    imported += 1
-                    if asset is not None:
-                        assets.append(asset)
-                elif status == "skipped":
-                    skipped += 1
-                elif status == "failed":
-                    failed += 1
-                else:  # cancelled
-                    cancelled = True
+            submit_until_full()
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    futures.pop(future)
+                    if future.cancelled():
+                        continue
+                    status, detail, asset = future.result()
+                    processed += 1
+                    details.append(detail)
+                    if status == "imported":
+                        imported += 1
+                        if asset is not None:
+                            assets.append(asset)
+                    elif status == "skipped":
+                        skipped += 1
+                    elif status == "failed":
+                        failed += 1
+                    else:  # cancelled
+                        cancelled = True
 
-                if progress_callback and total > 0:
-                    progress_callback(
-                        "import",
-                        processed / total,
-                        f"处理: {Path(detail['path']).name}",
-                    )
+                    if progress_callback and total > 0:
+                        progress_callback(
+                            "import",
+                            processed / total,
+                            f"处理: {Path(detail['path']).name}",
+                        )
 
-                # 用户取消：停止收集剩余结果，已提交未执行的任务由 shutdown 取消
                 if cancelled or (cancel_check and cancel_check()):
                     cancelled = True
-                    break
+                    for future in futures:
+                        future.cancel()
+                else:
+                    submit_until_full()
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # 等待已开始的文件操作收敛，避免数据库批量登记先于复制任务结束。
+            pool.shutdown(wait=True, cancel_futures=True)
 
         if assets:
             try:
@@ -540,14 +565,45 @@ class MediaImportService:
             workspace.mkdir(parents=True, exist_ok=True)
             dest = reserve_copy_path(workspace, dest_name)
         try:
-            shutil.copy2(str(source_path), str(dest))
-            # copy2 会连同源文件只读属性一起复制；两平台都补用户写权限，
+            with tempfile.NamedTemporaryFile(
+                dir=workspace, prefix=".dit-workspace-", delete=False
+            ) as temporary_file:
+                staging = Path(temporary_file.name)
+            source_checksum, errors = (
+                self.checksum_service.copy_file_with_checksum_to_targets(
+                    str(source_path), [str(staging)], ChecksumAlgorithm.XXHASH64
+                )
+            )
+            if errors.get(str(staging)):
+                raise OSError(errors[str(staging)])
+            if not self.checksum_service.verify_file(
+                str(staging), source_checksum.hash_value, ChecksumAlgorithm.XXHASH64
+            ):
+                raise OSError(f"工作副本校验失败: {source_path.name}")
+            shutil.copystat(source_path, staging, follow_symlinks=False)
+            if os.name != "nt":
+                file_fd = os.open(staging, os.O_RDONLY)
+                try:
+                    os.fsync(file_fd)
+                finally:
+                    os.close(file_fd)
+            staging.replace(dest)
+            if os.name != "nt":
+                directory_fd = os.open(workspace, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            # 保留源文件时间及权限属性，并补当前用户写权限，
             # 避免工作区副本后续重命名/删除失败。
             ensure_user_writable(dest)
+            self.checksum_service.remember_checksum_for_path(source_checksum, str(dest))
         except Exception:
             # 拷贝失败时清理占位/半成品文件
             try:
                 dest.unlink(missing_ok=True)
+                if "staging" in locals():
+                    staging.unlink(missing_ok=True)
             except OSError:
                 pass
             raise

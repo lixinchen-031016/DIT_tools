@@ -101,7 +101,10 @@ class CardAutomationService:
                     template.target_paths, source_path
                 )
                 job = self.backup_service.create_backup_job(
-                    source_path, targets, template.algorithm
+                    source_path,
+                    targets,
+                    template.algorithm,
+                    file_snapshot=files,
                 )
                 result["backup"] = self.backup_service.execute_backup(
                     job,

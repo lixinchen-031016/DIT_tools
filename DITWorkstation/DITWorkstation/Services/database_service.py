@@ -189,6 +189,22 @@ class DatabaseService:
             self._transaction_local.depth = depth
 
     @contextmanager
+    def _critical_transaction(self):
+        """以 FULL 同步提交文件交付账本，再恢复连接原有同步级别。"""
+        conn = self._get_conn()
+        if getattr(self._transaction_local, "depth", 0) > 0:
+            with self._transaction() as nested_conn:
+                yield nested_conn
+            return
+        previous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+        conn.execute("PRAGMA synchronous=FULL")
+        try:
+            with self._transaction() as transaction_conn:
+                yield transaction_conn
+        finally:
+            conn.execute(f"PRAGMA synchronous={previous}")
+
+    @contextmanager
     def transaction(self):
         """为跨仓储操作提供原子事务，仓储内事务会作为 savepoint 嵌套。"""
         with self._transaction() as conn:
@@ -429,7 +445,7 @@ class DatabaseService:
                 pass
 
     # 当前数据库 schema 版本：每次结构变更 +1，并在 _migrate_db 中补充对应迁移
-    _DB_VERSION = 11
+    _DB_VERSION = 13
 
     def _migrate_db(self):
         """按 PRAGMA user_version 分版本迁移数据库。
@@ -488,6 +504,14 @@ class DatabaseService:
                 self._migrate_v11(conn)
                 self._set_user_version(conn, 11)
                 logger.info("数据库迁移完成: v11")
+            if version < 12:
+                self._migrate_v12(conn)
+                self._set_user_version(conn, 12)
+                logger.info("数据库迁移完成: v12")
+            if version < 13:
+                self._migrate_v13(conn)
+                self._set_user_version(conn, 13)
+                logger.info("数据库迁移完成: v13")
 
             # FTS 创建必须晚于迁移前备份，否则备份会混入新建索引表。
             # v3 数据库若因中断或旧版本缺失索引，也在这里补建并重建一次。
@@ -542,12 +566,45 @@ class DatabaseService:
                 targets = json.loads(row["targets_json"] or "[]")
             except (json.JSONDecodeError, TypeError):
                 targets = []
+            ledger_rows = conn.execute(
+                """SELECT target_path, relative_path, state, stage_path FROM backup_job_copies
+                   WHERE job_id = ?""",
+                (row["job_id"],),
+            ).fetchall()
+            ledger_files: dict[str, list[str]] = {}
+            for ledger_row in ledger_rows:
+                if ledger_row["state"] in {"pending", "writing", "written", "verified"}:
+                    ledger_files.setdefault(ledger_row["target_path"], []).append(
+                        ledger_row["relative_path"]
+                    )
+                stage_text = ledger_row["stage_path"] or ""
+                if stage_text and ledger_row["state"] in {
+                    "pending",
+                    "writing",
+                    "written",
+                    "verified",
+                }:
+                    stage = Path(stage_text)
+                    target_root = Path(ledger_row["target_path"])
+                    try:
+                        if (
+                            stage.name.startswith(".dit-")
+                            and not stage.is_symlink()
+                            and stage.resolve().is_relative_to(target_root.resolve())
+                        ):
+                            stage.unlink(missing_ok=True)
+                    except (OSError, ValueError, RuntimeError):
+                        logger.warning(f"无法清理中断备份临时文件: {stage}")
             has_completed = False
+            incomplete_targets = []
             for target in targets:
                 if target.get("status") == "completed":
                     has_completed = True
                     continue
+                target_path = target.get("path", "")
+                incomplete_targets.append(target_path)
                 pending = list(target.get("pending_files", []))
+                pending.extend(ledger_files.get(target_path, []))
                 failed = list(target.get("failed_files", []))
                 for relative in pending:
                     if relative not in failed:
@@ -579,6 +636,26 @@ class DatabaseService:
                     now_local().isoformat(),
                     row["job_id"],
                 ),
+            )
+            conn.execute(
+                """UPDATE backup_job_copies SET state = 'failed', stage_path = '',
+                   error = '应用在备份执行期间退出，未完成文件已转入重试队列',
+                   updated_at = ? WHERE job_id = ?
+                   AND state IN ('pending', 'writing', 'written', 'verified')""",
+                (now_local().isoformat(), row["job_id"]),
+            )
+            for target_path in incomplete_targets:
+                conn.execute(
+                    """UPDATE backup_job_copies SET state = 'failed', stage_path = '',
+                       error = '应用在备份执行期间退出，目标文件将在重试时重新核验',
+                       updated_at = ? WHERE job_id = ? AND target_path = ?
+                       AND state IN ('pending', 'writing', 'written', 'verified')""",
+                    (now_local().isoformat(), row["job_id"], target_path),
+                )
+            conn.execute(
+                "UPDATE backup_job_manifests SET state = 'interrupted', strict_ready = 0, "
+                "committed_at = NULL WHERE job_id = ?",
+                (row["job_id"],),
             )
             logger.warning(f"备份任务已标记为中断待重试: {row['job_id']}")
 
@@ -918,6 +995,77 @@ class DatabaseService:
             )
 
         logger.info(f"数据库迁移 v11: 归一 {len(triples)} 个场记三元组到 shots 表")
+
+    @staticmethod
+    def _migrate_v12(conn):
+        """v12：规范化备份文件、目标副本和严格交付清单。"""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS backup_job_files (
+                job_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                source_dev INTEGER,
+                source_ino INTEGER,
+                source_ctime_ns INTEGER,
+                checksum TEXT DEFAULT '',
+                algorithm TEXT NOT NULL,
+                PRIMARY KEY (job_id, relative_path),
+                FOREIGN KEY (job_id) REFERENCES backup_jobs(job_id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS backup_job_copies (
+                job_id TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending',
+                stage_path TEXT DEFAULT '',
+                bytes_written INTEGER DEFAULT 0,
+                checksum TEXT DEFAULT '',
+                error TEXT DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, target_path, relative_path),
+                FOREIGN KEY (job_id, relative_path)
+                    REFERENCES backup_job_files(job_id, relative_path) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_backup_job_copies_state "
+            "ON backup_job_copies(job_id, state, target_path)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS backup_job_manifests (
+                job_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                strict_ready INTEGER NOT NULL DEFAULT 0,
+                manifest_hash TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                committed_at TEXT,
+                FOREIGN KEY (job_id) REFERENCES backup_jobs(job_id) ON DELETE CASCADE
+            )"""
+        )
+
+    @staticmethod
+    def _migrate_v13(conn):
+        """v13：将已发布目标文件的文件系统身份绑定到交付账本。"""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(backup_job_copies)").fetchall()
+        }
+        for name, definition in (
+            ("destination_dev", "INTEGER"),
+            ("destination_ino", "INTEGER"),
+            ("destination_size", "INTEGER"),
+            ("destination_mtime_ns", "INTEGER"),
+            ("destination_ctime_ns", "INTEGER"),
+        ):
+            if name not in columns:
+                conn.execute(
+                    f"ALTER TABLE backup_job_copies ADD COLUMN {name} {definition}"
+                )
 
     @staticmethod
     def _fts_table_exists(conn) -> bool:
@@ -1944,9 +2092,28 @@ class DatabaseService:
         """
         return self.backup_jobs.save(job, project_id)
 
+    def save_backup_progress(
+        self,
+        job,
+        project_id: str | None,
+        updates: list[dict],
+        *,
+        force: bool = False,
+    ) -> bool:
+        """增量保存作业进度，只持久化本批变更的文件副本状态。"""
+        return self.backup_jobs.save_progress(job, project_id, updates, force=force)
+
     def get_backup_job(self, job_id: str) -> dict | None:
         """获取单个备份作业的原始 dict；不存在返回 None。"""
         return self.backup_jobs.get(job_id)
+
+    def get_backup_manifest(self, job_id: str) -> dict | None:
+        """读取已提交或未完成作业的严格交付清单及其状态。"""
+        return self.backup_jobs.get_manifest(job_id)
+
+    def commit_backup_manifest(self, job_id: str) -> bool:
+        """确认所有文件副本均已校验并持久化后提交严格交付清单。"""
+        return self.backup_jobs.commit_manifest(job_id)
 
     def get_backup_jobs(self, project_id: str | None = None) -> list[dict]:
         """获取备份作业列表（原始 dict 形式，由调用方解析）。

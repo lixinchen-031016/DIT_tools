@@ -81,6 +81,14 @@ class TestBackupService(unittest.TestCase):
         copied_files = [f for f in copied_files if f.is_file()]
         self.assertEqual(len(copied_files), 6)
 
+    def test_disabled_copy_verification_is_not_reported_as_verified(self):
+        job = self.service.create_backup_job(self.source_dir, [self.target1_dir])
+
+        result = self.service.execute_backup(job, verify=False)
+
+        self.assertEqual(result.targets[0].status, CopyStatus.COMPLETED)
+        self.assertFalse(result.targets[0].verified)
+
     def test_multi_target_backup(self):
         """TR-3.1: 同时向2个以上目标位置备份成功"""
         job = self.service.create_backup_job(
@@ -93,6 +101,26 @@ class TestBackupService(unittest.TestCase):
             self.assertEqual(target.status, CopyStatus.COMPLETED)
             self.assertTrue(target.verified)
             self.assertEqual(target.completed_files, 6)
+
+    def test_multi_target_backup_reads_each_source_file_once(self):
+        service = BackupService()
+        reads = []
+        original_copy = service.checksum_service.copy_file_with_checksum_to_targets
+
+        def track_source_reads(src_path, *args, **kwargs):
+            reads.append(src_path)
+            return original_copy(src_path, *args, **kwargs)
+
+        service.checksum_service.copy_file_with_checksum_to_targets = track_source_reads
+        job = service.create_backup_job(
+            self.source_dir, [self.target1_dir, self.target2_dir]
+        )
+
+        result = service.execute_backup(job)
+
+        self.assertEqual(result.status, BackupStatus.COMPLETED)
+        self.assertEqual(len(reads), 6)
+        self.assertEqual(len(set(reads)), 6)
 
     def test_backup_checksum_verification(self):
         """TR-3.2: 所有备份的校验和验证都通过"""
@@ -149,21 +177,38 @@ class TestBackupService(unittest.TestCase):
         """单文件失败不中断整个目标：其余文件继续拷贝，目标标记 FAILED"""
         service = BackupService()
         checksum_svc = service.checksum_service
-        orig = checksum_svc.copy_file_with_checksum
+        orig = checksum_svc.copy_file_with_checksum_to_targets
 
         def fake_copy(
             src_path,
-            dest_path,
+            destinations,
             algorithm=ChecksumAlgorithm.XXHASH64,
             progress_callback=None,
             cancel_check=None,
+            **kwargs,
         ):
-            # 仅 target1 中名为 test_file_1 的源文件模拟损坏
-            if "test_file_1" in str(src_path) and "target1" in str(dest_path):
-                raise OSError("模拟源文件损坏")
-            return orig(src_path, dest_path, algorithm, progress_callback, cancel_check)
+            failing = "test_file_1" in str(src_path)
+            good_destinations = [
+                path for path in destinations if not (failing and "target1" in path)
+            ]
+            checksum, errors = orig(
+                src_path,
+                good_destinations,
+                algorithm,
+                progress_callback,
+                cancel_check,
+                **kwargs,
+            )
+            errors.update(
+                {
+                    path: "模拟源文件损坏"
+                    for path in destinations
+                    if path not in good_destinations
+                }
+            )
+            return checksum, errors
 
-        checksum_svc.copy_file_with_checksum = fake_copy
+        checksum_svc.copy_file_with_checksum_to_targets = fake_copy
 
         job = service.create_backup_job(
             self.source_dir, [self.target1_dir, self.target2_dir]

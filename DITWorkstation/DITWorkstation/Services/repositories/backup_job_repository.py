@@ -1,9 +1,11 @@
 """Backup-job persistence and legacy row deserialization."""
 
+import hashlib
 import json
 from datetime import datetime
 
-from DITWorkstation.Utils import logger
+from DITWorkstation.Utils import logger, now_local
+from DITWorkstation.Utils.common import contained_path, local_path
 
 from .base_repository import BaseRepository
 
@@ -21,22 +23,7 @@ class BackupJobRepository(BaseRepository):
                 logger.warning(f"备份作业关联项目不存在，改为未关联: {project_id}")
                 project_id = None
         targets_json = json.dumps(
-            [
-                {
-                    "path": target.path,
-                    "name": target.name,
-                    "status": target.status.value,
-                    "total_files": target.total_files,
-                    "completed_files": target.completed_files,
-                    "total_bytes": target.total_bytes,
-                    "copied_bytes": target.copied_bytes,
-                    "verified": target.verified,
-                    "error_message": target.error_message,
-                    "failed_files": list(target.failed_files),
-                    "pending_files": list(target.pending_files),
-                }
-                for target in job.targets
-            ],
+            [self._target_payload(target, include_files=True) for target in job.targets],
             ensure_ascii=False,
         )
         failed_files_json = json.dumps(
@@ -47,13 +34,10 @@ class BackupJobRepository(BaseRepository):
             ],
             ensure_ascii=False,
         )
-        snapshots_json = json.dumps(
-            list(getattr(job, "_files_cache", []) or []),
-            ensure_ascii=False,
-            default=str,
-        )
+        snapshots = list(getattr(job, "_files_cache", []) or [])
+        snapshots_json = json.dumps(snapshots, ensure_ascii=False, default=str)
         try:
-            with self._transaction() as conn:
+            with self._database._critical_transaction() as conn:
                 conn.execute(
                     """INSERT OR REPLACE INTO backup_jobs
                        (job_id, project_id, source_path, algorithm, total_files, total_bytes,
@@ -74,10 +58,382 @@ class BackupJobRepository(BaseRepository):
                         job.completed_at.isoformat() if job.completed_at else None,
                     ),
                 )
+                conn.executemany(
+                    """INSERT INTO backup_job_files
+                       (job_id, relative_path, source_path, file_size, mtime_ns,
+                        source_dev, source_ino, source_ctime_ns, checksum, algorithm)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        (
+                            job.job_id,
+                            item.get("relative") or item.get("name") or item["path"],
+                            item["path"],
+                            int(item.get("size", 0)),
+                            int(item.get("mtime_ns", 0)),
+                            item.get("source_dev"),
+                            item.get("source_ino"),
+                            item.get("source_ctime_ns"),
+                            str(item.get("checksum", "")),
+                            job.algorithm.value,
+                        )
+                        for item in snapshots
+                    ],
+                )
+                copy_rows = []
+                for target in job.targets:
+                    pending = set(target.pending_files)
+                    failed_set = set(target.failed_files)
+                    for item in snapshots:
+                        relative = item.get("relative") or item.get("name") or item["path"]
+                        recorded_state = target.copy_states.get(relative)
+                        if relative in failed_set:
+                            state = "failed"
+                        elif relative in pending:
+                            state = "pending"
+                        elif recorded_state in {
+                            "committed",
+                            "unverified",
+                            "failed",
+                            "verified",
+                            "written",
+                            "writing",
+                        }:
+                            state = recorded_state
+                        elif target.status.value == "completed":
+                            state = "committed" if target.verified else "unverified"
+                        else:
+                            state = "pending"
+                        identity = target.copy_identities.get(relative, {})
+                        copy_rows.append(
+                            (
+                                job.job_id,
+                                target.path,
+                                relative,
+                                state,
+                                "",
+                                int(item.get("size", 0))
+                                if state in {"verified", "committed", "unverified"}
+                                else 0,
+                                str(item.get("checksum", "")),
+                                target.error_message if state == "failed" else "",
+                                job.completed_at.isoformat()
+                                if job.completed_at
+                                else job.created_at.isoformat(),
+                                identity.get("st_dev"),
+                                identity.get("st_ino"),
+                                identity.get("st_size"),
+                                identity.get("st_mtime_ns"),
+                                identity.get("st_ctime_ns"),
+                            )
+                        )
+                conn.executemany(
+                    """INSERT INTO backup_job_copies
+                       (job_id, target_path, relative_path, state, stage_path,
+                        bytes_written, checksum, error, updated_at, destination_dev,
+                        destination_ino, destination_size, destination_mtime_ns,
+                        destination_ctime_ns)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    copy_rows,
+                )
+                self._store_manifest(conn, job, snapshots, copy_rows)
                 logger.info(f"持久化备份作业: {job.job_id} (project={project_id})")
             return True
         except Exception as exc:
             logger.error(f"持久化备份作业失败 {job.job_id}: {exc}")
+            return False
+
+    @staticmethod
+    def _target_payload(target, *, include_files: bool) -> dict:
+        payload = {
+            "path": target.path,
+            "name": target.name,
+            "status": target.status.value,
+            "total_files": target.total_files,
+            "completed_files": target.completed_files,
+            "total_bytes": target.total_bytes,
+            "copied_bytes": target.copied_bytes,
+            "verified": target.verified,
+            "error_message": target.error_message,
+        }
+        if include_files:
+            payload["failed_files"] = list(target.failed_files)
+            payload["pending_files"] = list(target.pending_files)
+        else:
+            payload["failed_files"] = []
+            payload["pending_files"] = []
+        return payload
+
+    def save_progress(
+        self, job, project_id: str | None, updates: list[dict], *, force: bool = False
+    ) -> bool:
+        """只写目标摘要与发生变化的副本状态，不重序列化全量源清单。"""
+        targets_json = json.dumps(
+            [self._target_payload(target, include_files=False) for target in job.targets],
+            ensure_ascii=False,
+        )
+        try:
+            with self._database._critical_transaction() as conn:
+                if force or not updates:
+                    conn.execute(
+                        """UPDATE backup_jobs SET status = ?, targets_json = ?,
+                           completed_at = ? WHERE job_id = ?""",
+                        (
+                            job.status.value,
+                            targets_json,
+                            job.completed_at.isoformat() if job.completed_at else None,
+                            job.job_id,
+                        ),
+                    )
+                for update in updates:
+                    target_path = update["target_path"]
+                    relative = update["relative_path"]
+                    state = update["state"]
+                    cursor = conn.execute(
+                        """UPDATE backup_job_copies SET state = ?, stage_path = ?,
+                           bytes_written = ?, checksum = ?, error = ?, updated_at = ?,
+                           destination_dev = ?, destination_ino = ?, destination_size = ?,
+                           destination_mtime_ns = ?, destination_ctime_ns = ?
+                           WHERE job_id = ? AND target_path = ? AND relative_path = ?""",
+                        (
+                            state,
+                            update.get("stage_path", ""),
+                            int(update.get("bytes_written", 0)),
+                            update.get("checksum", ""),
+                            update.get("error", ""),
+                            now_local().isoformat(),
+                            update.get("destination_dev"),
+                            update.get("destination_ino"),
+                            update.get("destination_size"),
+                            update.get("destination_mtime_ns"),
+                            update.get("destination_ctime_ns"),
+                            job.job_id,
+                            target_path,
+                            relative,
+                        ),
+                    )
+                    if cursor.rowcount == 0:
+                        conn.execute(
+                            """INSERT OR IGNORE INTO backup_job_copies
+                               (job_id, target_path, relative_path, state, stage_path,
+                                bytes_written, checksum, error, updated_at, destination_dev,
+                                destination_ino, destination_size, destination_mtime_ns,
+                                destination_ctime_ns)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                job.job_id,
+                                target_path,
+                                relative,
+                                state,
+                                update.get("stage_path", ""),
+                                int(update.get("bytes_written", 0)),
+                                update.get("checksum", ""),
+                                update.get("error", ""),
+                                now_local().isoformat(),
+                                update.get("destination_dev"),
+                                update.get("destination_ino"),
+                                update.get("destination_size"),
+                                update.get("destination_mtime_ns"),
+                                update.get("destination_ctime_ns"),
+                            ),
+                        )
+                    checksum = update.get("checksum")
+                    if checksum:
+                        conn.execute(
+                            """UPDATE backup_job_files SET checksum = ?
+                               WHERE job_id = ? AND relative_path = ?""",
+                            (checksum, job.job_id, relative),
+                        )
+            return True
+        except Exception as exc:
+            logger.error(f"增量持久化备份进度失败 {job.job_id}: {exc}")
+            return False
+
+    @staticmethod
+    def _store_manifest(conn, job, snapshots: list[dict], copy_rows: list[tuple]) -> None:
+        files = [
+            {
+                "relative_path": item.get("relative") or item.get("name") or item["path"],
+                "source_path": item["path"],
+                "size": int(item.get("size", 0)),
+                "mtime_ns": int(item.get("mtime_ns", 0)),
+                "source_identity": {
+                    "device": item.get("source_dev"),
+                    "inode": item.get("source_ino"),
+                    "ctime_ns": item.get("source_ctime_ns"),
+                },
+                "checksum": str(item.get("checksum", "")),
+                "algorithm": job.algorithm.value,
+            }
+            for item in snapshots
+        ]
+        copies = [
+            {
+                "target_path": row[1],
+                "relative_path": row[2],
+                "state": row[3],
+                "checksum": row[6],
+                "destination_identity": {
+                    "device": row[9],
+                    "inode": row[10],
+                    "size": row[11],
+                    "mtime_ns": row[12],
+                    "ctime_ns": row[13],
+                },
+            }
+            for row in copy_rows
+        ]
+        strict_ready = (
+            job.status.value == "completed"
+            and bool(job.targets)
+            and all(target.status.value == "completed" and target.verified for target in job.targets)
+            and all(item["checksum"] for item in files)
+            and all(item["state"] == "committed" for item in copies)
+            and all(
+                item["destination_identity"]["device"] is not None
+                and item["destination_identity"]["size"] is not None
+                and item["destination_identity"]["mtime_ns"] is not None
+                and item["destination_identity"]["ctime_ns"] is not None
+                for item in copies
+            )
+        )
+        document = {
+            "version": 1,
+            "job_id": job.job_id,
+            "source_path": job.source_path,
+            "algorithm": job.algorithm.value,
+            "files": files,
+            "copies": copies,
+        }
+        manifest_json = json.dumps(
+            document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        manifest_hash = hashlib.sha256(manifest_json.encode("utf-8")).hexdigest()
+        state = (
+            "running"
+            if job.status.value == "running"
+            else "candidate"
+            if strict_ready
+            else "incomplete"
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO backup_job_manifests
+               (job_id, version, state, strict_ready, manifest_hash, manifest_json, committed_at)
+               VALUES (?, 1, ?, ?, ?, ?, ?)""",
+            (
+                job.job_id,
+                state,
+                0,
+                manifest_hash,
+                manifest_json,
+                job.completed_at.isoformat() if strict_ready and job.completed_at else None,
+            ),
+        )
+
+    def commit_manifest(self, job_id: str) -> bool:
+        """确认清单哈希和全部必需副本后，提交严格交付状态。"""
+        try:
+            with self._database._critical_transaction() as conn:
+                row = conn.execute(
+                    """SELECT m.manifest_json, m.manifest_hash, j.status, j.targets_json
+                       FROM backup_job_manifests m JOIN backup_jobs j USING (job_id)
+                       WHERE m.job_id = ?""",
+                    (job_id,),
+                ).fetchone()
+                if row is None or row["status"] != "completed":
+                    return False
+                document = json.loads(row["manifest_json"])
+                canonical = json.dumps(
+                    document,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                targets = json.loads(row["targets_json"] or "[]")
+                copies = conn.execute(
+                    """SELECT target_path, relative_path, state, destination_dev,
+                              destination_ino, destination_size, destination_mtime_ns,
+                              destination_ctime_ns, checksum
+                       FROM backup_job_copies WHERE job_id = ?""",
+                    (job_id,),
+                ).fetchall()
+                required_copies = len(document.get("files", [])) * len(targets)
+                candidate_is_valid = (
+                    digest == row["manifest_hash"]
+                    and bool(targets)
+                    and all(
+                        target.get("status") == "completed"
+                        and target.get("verified")
+                        for target in targets
+                    )
+                    and all(file.get("checksum") for file in document.get("files", []))
+                    and len(copies) == required_copies
+                    and all(copy["state"] == "committed" for copy in copies)
+                )
+                if candidate_is_valid:
+                    manifest_copies = {
+                        (item["target_path"], item["relative_path"]): item
+                        for item in document.get("copies", [])
+                    }
+                    for copy in copies:
+                        declared = manifest_copies.get(
+                            (copy["target_path"], copy["relative_path"])
+                        )
+                        if any(
+                            copy[column] is None
+                            for column in (
+                                "destination_dev",
+                                "destination_ino",
+                                "destination_size",
+                                "destination_mtime_ns",
+                                "destination_ctime_ns",
+                            )
+                        ):
+                            candidate_is_valid = False
+                            break
+                        identity = declared.get("destination_identity", {}) if declared else {}
+                        if (
+                            declared is None
+                            or declared.get("state") != "committed"
+                            or declared.get("checksum") != copy["checksum"]
+                            or identity.get("device") != copy["destination_dev"]
+                            or identity.get("inode") != copy["destination_ino"]
+                            or identity.get("size") != copy["destination_size"]
+                            or identity.get("mtime_ns") != copy["destination_mtime_ns"]
+                            or identity.get("ctime_ns") != copy["destination_ctime_ns"]
+                        ):
+                            candidate_is_valid = False
+                            break
+                        root = local_path(copy["target_path"]).resolve()
+                        destination = contained_path(root, copy["relative_path"])
+                        stat = destination.stat()
+                        if (
+                            not destination.is_file()
+                            or destination.is_symlink()
+                            or not destination.resolve().is_relative_to(root)
+                            or stat.st_dev != copy["destination_dev"]
+                            or stat.st_ino != copy["destination_ino"]
+                            or stat.st_size != copy["destination_size"]
+                            or stat.st_mtime_ns != copy["destination_mtime_ns"]
+                            or stat.st_ctime_ns != copy["destination_ctime_ns"]
+                        ):
+                            candidate_is_valid = False
+                            break
+                if not candidate_is_valid:
+                    conn.execute(
+                        "UPDATE backup_job_manifests SET state = 'incomplete', "
+                        "strict_ready = 0, committed_at = NULL WHERE job_id = ?",
+                        (job_id,),
+                    )
+                    return False
+                conn.execute(
+                    "UPDATE backup_job_manifests SET state = 'committed', strict_ready = 1, "
+                    "committed_at = ? WHERE job_id = ?",
+                    (now_local().isoformat(), job_id),
+                )
+                return True
+        except Exception as exc:
+            logger.error(f"严格交付清单提交失败 {job_id}: {exc}")
             return False
 
     def get(self, job_id: str) -> dict | None:
@@ -85,7 +441,28 @@ class BackupJobRepository(BaseRepository):
             row = conn.execute(
                 "SELECT * FROM backup_jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
-        return self._deserialize_row(row) if row is not None else None
+            return self._deserialize_row(row, conn) if row is not None else None
+
+    def get_manifest(self, job_id: str) -> dict | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM backup_job_manifests WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            document = json.loads(row["manifest_json"])
+        except (json.JSONDecodeError, TypeError):
+            document = {}
+        return {
+            "job_id": row["job_id"],
+            "version": row["version"],
+            "state": row["state"],
+            "strict_ready": bool(row["strict_ready"]),
+            "manifest_hash": row["manifest_hash"],
+            "committed_at": row["committed_at"],
+            "document": document,
+        }
 
     def list_all(self, project_id: str | None = None) -> list[dict]:
         with self._connection() as conn:
@@ -98,9 +475,9 @@ class BackupJobRepository(BaseRepository):
                 rows = conn.execute(
                     "SELECT * FROM backup_jobs ORDER BY created_at DESC"
                 ).fetchall()
-        return [self._deserialize_row(row) for row in rows]
+            return [self._deserialize_row(row, conn) for row in rows]
 
-    def _deserialize_row(self, row) -> dict:
+    def _deserialize_row(self, row, conn=None) -> dict:
         try:
             targets = json.loads(row["targets_json"]) if row["targets_json"] else []
         except (json.JSONDecodeError, TypeError):
@@ -124,6 +501,83 @@ class BackupJobRepository(BaseRepository):
             snapshots = json.loads(row["snapshot_json"]) if row["snapshot_json"] else []
         except (json.JSONDecodeError, TypeError):
             snapshots = []
+        ledger_copies = []
+        if conn is not None:
+            file_rows = conn.execute(
+                """SELECT relative_path, source_path, file_size, mtime_ns,
+                          source_dev, source_ino, source_ctime_ns, checksum, algorithm
+                   FROM backup_job_files WHERE job_id = ? ORDER BY relative_path""",
+                (row["job_id"],),
+            ).fetchall()
+            if file_rows:
+                snapshots = [
+                    {
+                        "relative": item["relative_path"],
+                        "path": item["source_path"],
+                        "size": item["file_size"],
+                        "mtime_ns": item["mtime_ns"],
+                        "source_dev": item["source_dev"],
+                        "source_ino": item["source_ino"],
+                        "source_ctime_ns": item["source_ctime_ns"],
+                        "checksum": item["checksum"] or "",
+                        "algorithm": item["algorithm"],
+                    }
+                    for item in file_rows
+                ]
+            ledger_copies = conn.execute(
+                """SELECT target_path, relative_path, state, stage_path, bytes_written,
+                          checksum, error, destination_dev, destination_ino,
+                          destination_size, destination_mtime_ns, destination_ctime_ns
+                   FROM backup_job_copies WHERE job_id = ?""",
+                (row["job_id"],),
+            ).fetchall()
+        if ledger_copies:
+            by_target: dict[str, dict[str, list[str]]] = {}
+            for copy in ledger_copies:
+                buckets = by_target.setdefault(
+                    copy["target_path"], {"pending": [], "failed": []}
+                )
+                if copy["state"] in {"pending", "writing", "written", "verified"}:
+                    buckets["pending"].append(copy["relative_path"])
+                elif copy["state"] in {"failed", "unverified"}:
+                    buckets["failed"].append(copy["relative_path"])
+            for target in targets:
+                buckets = by_target.get(target["path"])
+                if buckets is not None:
+                    target["pending_files"] = buckets["pending"]
+                    target["failed_files"] = buckets["failed"]
+                    target["copy_states"] = {
+                        copy["relative_path"]: copy["state"]
+                        for copy in ledger_copies
+                        if copy["target_path"] == target["path"]
+                    }
+                    target["copy_identities"] = {
+                        copy["relative_path"]: {
+                            "st_dev": copy["destination_dev"],
+                            "st_ino": copy["destination_ino"],
+                            "st_size": copy["destination_size"],
+                            "st_mtime_ns": copy["destination_mtime_ns"],
+                            "st_ctime_ns": copy["destination_ctime_ns"],
+                        }
+                        for copy in ledger_copies
+                        if copy["target_path"] == target["path"]
+                        and copy["destination_size"] is not None
+                    }
+                    completed_copies = [
+                        copy
+                        for copy in ledger_copies
+                        if copy["target_path"] == target["path"]
+                        and copy["state"] in {"committed", "unverified"}
+                    ]
+                    target["completed_files"] = len(completed_copies)
+                    target["copied_bytes"] = sum(
+                        int(copy["bytes_written"] or 0) for copy in completed_copies
+                    )
+            failed = [
+                {"path": path, "files": buckets["failed"]}
+                for path, buckets in by_target.items()
+                if buckets["failed"]
+            ]
         return {
             "job_id": row["job_id"],
             "project_id": row["project_id"],

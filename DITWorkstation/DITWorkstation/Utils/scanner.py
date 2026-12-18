@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 #: Windows 隐藏/系统属性；非 Windows 平台不存在这些常量，取默认值即可
@@ -29,22 +29,15 @@ def scan_files(
     提供 ``batch_callback`` 时仍返回完整列表以兼容简单调用方；长任务可仅在
     回调中消费每批并忽略返回值，后续可无缝换为纯迭代接口。
     """
-    base = Path(root)
-    if not base.exists():
-        raise FileNotFoundError(f"目录不存在: {base}")
-    if cancel_check and cancel_check():
-        raise InterruptedError("文件扫描已取消")
-    if base.is_file():
-        return [base] if _matches(base, extensions, include_hidden) else []
-    allowed = {extension.lower() for extension in extensions} if extensions else None
     files, batch = [], []
-    for path in _iter_scan_paths(base, recursive, include_hidden, cancel_check, strict):
-        if cancel_check and cancel_check():
-            raise InterruptedError("文件扫描已取消")
-        if not _is_visible_file(path, include_hidden):
-            continue
-        if allowed is not None and path.suffix.lower() not in allowed:
-            continue
+    for path in iter_scan_files(
+        root,
+        extensions,
+        recursive=recursive,
+        strict=strict,
+        include_hidden=include_hidden,
+        cancel_check=cancel_check,
+    ):
         files.append(path)
         batch.append(path)
         if batch_callback and len(batch) >= max(1, batch_size):
@@ -53,6 +46,37 @@ def scan_files(
     if batch_callback and batch:
         _emit_batch(batch_callback, batch)
     return files
+
+
+def iter_scan_files(
+    root: str | Path,
+    extensions: Iterable[str] | None = None,
+    *,
+    recursive: bool = True,
+    strict: bool = False,
+    include_hidden: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Iterator[Path]:
+    """惰性枚举目录中的文件，避免调用方为扫描结果保留完整列表。"""
+    base = Path(root)
+    if not base.exists():
+        raise FileNotFoundError(f"目录不存在: {base}")
+    if cancel_check and cancel_check():
+        raise InterruptedError("文件扫描已取消")
+    if base.is_file():
+        if _matches(base, extensions, include_hidden):
+            yield base
+        return
+
+    allowed = {extension.lower() for extension in extensions} if extensions else None
+    for path in _iter_scan_paths(base, recursive, include_hidden, cancel_check, strict):
+        if cancel_check and cancel_check():
+            raise InterruptedError("文件扫描已取消")
+        if not _is_visible_file(path, include_hidden):
+            continue
+        if allowed is not None and path.suffix.lower() not in allowed:
+            continue
+        yield path
 
 
 def _iter_scan_paths(

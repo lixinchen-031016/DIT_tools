@@ -33,7 +33,7 @@ from DITWorkstation.Utils.common import (
     resolve_project_directory,
     sanitize_filename,
 )
-from DITWorkstation.Utils.scanner import scan_files
+from DITWorkstation.Utils.scanner import iter_scan_files, scan_files
 
 
 class TestFormatSize(unittest.TestCase):
@@ -58,6 +58,13 @@ class TestFormatSize(unittest.TestCase):
 
 
 class TestScanner(unittest.TestCase):
+    def test_iter_scan_files_matches_compatibility_wrapper(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a.mov").write_bytes(b"a")
+            Path(root, "b.jpg").write_bytes(b"b")
+            expected = scan_files(root, extensions={".mov"})
+            assert list(iter_scan_files(root, extensions={".mov"})) == expected
+
     def test_cancel_check_interrupts_directory_walk(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, "nested").mkdir()

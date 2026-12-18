@@ -128,12 +128,17 @@ def test_backup_failure_preserves_existing_target_and_cleans_staging(
 
     service = BackupService()
 
-    def fail_after_partial_copy(*args, **kwargs):
-        Path(args[1]).write_bytes(b"partial data")
-        raise OSError("simulated disk failure")
+    original_hash = service.checksum_service.compute_file_checksum_fresh
+
+    def fail_after_partial_copy(src_path, destinations, algorithm, **kwargs):
+        Path(destinations[0]).write_bytes(b"partial data")
+        checksum = original_hash(src_path, algorithm)
+        return checksum, {destinations[0]: "simulated disk failure"}
 
     monkeypatch.setattr(
-        service.checksum_service, "copy_file_with_checksum", fail_after_partial_copy
+        service.checksum_service,
+        "copy_file_with_checksum_to_targets",
+        fail_after_partial_copy,
     )
     result = service.execute_backup(
         service.create_backup_job(str(source), [str(target)])

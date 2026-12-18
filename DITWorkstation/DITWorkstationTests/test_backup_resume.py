@@ -18,6 +18,46 @@ def _make_sources(tmp_path, count=3, size=10000):
     return src
 
 
+def test_running_snapshot_persistence_is_batched(monkeypatch):
+    """运行中进度按批次保存，避免逐文件重写完整快照。"""
+    svc = BackupService()
+    saves = []
+    monkeypatch.setattr(
+        svc,
+        "_persist_snapshot",
+        lambda job, project_id, updates=None, force=False: saves.append(updates),
+    )
+    persist = svc._throttled_persist_callback(
+        BackupJob(job_id="job", source_path="/source"),
+        None,
+        max_interval=60,
+        batch_size=3,
+    )
+    for _ in range(2):
+        persist({"state": "pending"})
+    assert saves == []
+    persist({"state": "pending"})
+    assert len(saves) == 1
+    for _ in range(6):
+        persist({"state": "pending"})
+    assert len(saves) == 3
+
+
+def test_progress_notifications_are_throttled_but_completion_is_emitted():
+    emitted = []
+    callback = BackupService._throttled_progress_callback(
+        lambda target, progress, message: emitted.append((target, progress, message)),
+        interval=60,
+    )
+    assert callback is not None
+
+    callback("target", 0.1, "copy")
+    callback("target", 0.2, "copy")
+    callback("target", 1.0, "complete")
+
+    assert emitted == [("target", 0.1, "copy"), ("target", 1.0, "complete")]
+
+
 def test_resume_skips_existing_files(tmp_path):
     """目标已存在且校验一致的文件在重新备份时跳过（mtime 不变）"""
     src = _make_sources(tmp_path)
@@ -39,6 +79,237 @@ def test_resume_skips_existing_files(tmp_path):
     for p in dst.iterdir():
         if p.is_file():
             assert p.stat().st_mtime_ns == mtimes[p.name]
+
+
+def test_incremental_existing_files_are_independently_verified(tmp_path):
+    src = _make_sources(tmp_path)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    db = DatabaseService(db_path=tmp_path / "incremental.db")
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+
+    first = svc.execute_backup(svc.create_backup_job(str(src), [str(dst)]))
+    assert first.targets[0].verified
+    incremental = svc.create_incremental_backup_job(str(src), [str(dst)])
+
+    result = svc.execute_backup(incremental)
+
+    assert result.status == BackupStatus.COMPLETED
+    assert result.targets[0].verified
+    manifest = db.get_backup_manifest(result.job_id)
+    assert manifest is not None
+    assert manifest["strict_ready"]
+    assert manifest["state"] == "committed"
+    assert len(manifest["document"]["files"]) == 3
+    db.close_all()
+
+
+def test_unverified_copy_cannot_commit_strict_delivery_manifest(tmp_path):
+    src = _make_sources(tmp_path, count=1)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    db = DatabaseService(db_path=tmp_path / "unverified.db")
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    job = svc.create_backup_job(str(src), [str(dst)])
+
+    result = svc.execute_backup(job, verify=False)
+
+    manifest = db.get_backup_manifest(result.job_id)
+    assert manifest is not None
+    assert not manifest["strict_ready"]
+    assert manifest["state"] == "incomplete"
+    assert result.__dict__["strict_ready"] is False
+    db.close_all()
+
+
+def test_manifest_commit_rechecks_published_file_identity(tmp_path):
+    src = _make_sources(tmp_path, count=1)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    db = DatabaseService(db_path=tmp_path / "manifest-identity.db")
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    job = svc.create_backup_job(str(src), [str(dst)])
+    result = svc.execute_backup(job)
+    assert db.get_backup_manifest(result.job_id)["strict_ready"]
+
+    delivered = dst / "f0.dat"
+    delivered.write_bytes(b"X" * delivered.stat().st_size)
+
+    assert not db.commit_backup_manifest(result.job_id)
+    manifest = db.get_backup_manifest(result.job_id)
+    assert manifest is not None
+    assert not manifest["strict_ready"]
+    assert manifest["state"] == "incomplete"
+    db.close_all()
+
+
+def test_incremental_copy_ledger_persists_each_target_state(tmp_path):
+    src = _make_sources(tmp_path, count=2)
+    dst_a = tmp_path / "a"
+    dst_b = tmp_path / "b"
+    dst_a.mkdir()
+    dst_b.mkdir()
+    db = DatabaseService(db_path=tmp_path / "ledger.db")
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    result = svc.execute_backup(
+        svc.create_backup_job(str(src), [str(dst_a), str(dst_b)])
+    )
+
+    loaded = svc.load_job(result.job_id)
+    assert loaded is not None
+    assert all(target.copy_states == {"f0.dat": "committed", "f1.dat": "committed"} for target in loaded.targets)
+    with db._connection() as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM backup_job_files WHERE job_id = ?",
+            (result.job_id,),
+        ).fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT count(*) FROM backup_job_copies WHERE job_id = ? AND state = 'committed'",
+            (result.job_id,),
+        ).fetchone()[0] == 4
+    db.close_all()
+
+
+def test_progress_updates_do_not_rewrite_full_source_snapshot(tmp_path):
+    src = _make_sources(tmp_path, count=2)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    db = DatabaseService(db_path=tmp_path / "incremental-progress.db")
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    job = svc.create_backup_job(str(src), [str(dst)])
+    job.status = BackupStatus.RUNNING
+    target = job.targets[0]
+    target.pending_files = [item["relative"] for item in job.__dict__["_files_cache"]]
+    db.save_backup_job(job)
+    with db._connection() as connection:
+        before = connection.execute(
+            "SELECT snapshot_json FROM backup_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+
+    db.save_backup_progress(
+        job,
+        None,
+        [
+            {
+                "target_path": str(dst),
+                "relative_path": "f0.dat",
+                "state": "writing",
+                "stage_path": str(dst / ".dit-job-stage"),
+                "bytes_written": 512,
+            }
+        ],
+        force=True,
+    )
+    with db._connection() as connection:
+        after = connection.execute(
+            "SELECT snapshot_json FROM backup_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+        progress_state = connection.execute(
+            """SELECT state, bytes_written FROM backup_job_copies
+               WHERE job_id = ? AND target_path = ? AND relative_path = 'f0.dat'""",
+            (job.job_id, str(dst)),
+        ).fetchone()
+
+    assert before == after
+    assert tuple(progress_state) == ("writing", 512)
+    db.close_all()
+
+
+def test_interrupted_ledger_cleans_owned_stage_and_requeues_file(tmp_path):
+    src = _make_sources(tmp_path, count=1)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    db_path = tmp_path / "interrupted-ledger.db"
+    db = DatabaseService(db_path=db_path)
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    job = svc.create_backup_job(str(src), [str(dst)])
+    job.status = BackupStatus.RUNNING
+    job.targets[0].pending_files = ["f0.dat"]
+    db.save_backup_job(job)
+    stage = dst / ".dit-interrupted-stage"
+    stage.write_bytes(b"partial")
+    db.save_backup_progress(
+        job,
+        None,
+        [
+            {
+                "target_path": str(dst),
+                "relative_path": "f0.dat",
+                "state": "writing",
+                "stage_path": str(stage),
+                "bytes_written": 7,
+            }
+        ],
+        force=True,
+    )
+    db.close_all()
+
+    reopened = DatabaseService(db_path=db_path)
+    recovered = BackupService(db_service=reopened).load_job(job.job_id)
+
+    assert recovered is not None
+    assert recovered.status == BackupStatus.FAILED
+    assert recovered.targets[0].failed_files == ["f0.dat"]
+    assert recovered.targets[0].pending_files == []
+    assert not stage.exists()
+    assert recovered.targets[0].copy_states["f0.dat"] == "failed"
+    reopened.close_all()
+
+
+def test_interrupted_recovery_preserves_committed_copies(tmp_path):
+    src = _make_sources(tmp_path, count=2)
+    dst = tmp_path / "dst"
+    db_path = tmp_path / "partial-recovery.db"
+    db = DatabaseService(db_path=db_path)
+    svc = BackupService(db_service=db, checksum_service=ChecksumService())
+    job = svc.create_backup_job(str(src), [str(dst)])
+    job.status = BackupStatus.RUNNING
+    target = job.targets[0]
+    target.status = CopyStatus.COPYING
+    target.pending_files = ["f1.dat"]
+    target.copy_states = {"f0.dat": "committed", "f1.dat": "writing"}
+    committed = dst / "f0.dat"
+    committed.parent.mkdir(parents=True, exist_ok=True)
+    committed.write_bytes((src / "f0.dat").read_bytes())
+    stat = committed.stat()
+    target.copy_identities = {
+        "f0.dat": {
+            "st_dev": stat.st_dev,
+            "st_ino": stat.st_ino,
+            "st_size": stat.st_size,
+            "st_mtime_ns": stat.st_mtime_ns,
+            "st_ctime_ns": stat.st_ctime_ns,
+        }
+    }
+    db.save_backup_job(job)
+    stage = dst / ".dit-interrupted-f1"
+    stage.write_bytes(b"partial")
+    db.save_backup_progress(
+        job,
+        None,
+        [
+            {
+                "target_path": str(dst),
+                "relative_path": "f1.dat",
+                "state": "writing",
+                "stage_path": str(stage),
+                "bytes_written": 7,
+            }
+        ],
+        force=True,
+    )
+    db.close_all()
+
+    reopened = DatabaseService(db_path=db_path)
+    recovered = BackupService(db_service=reopened).load_job(job.job_id)
+    assert recovered is not None
+    assert recovered.targets[0].failed_files == ["f1.dat"]
+    assert recovered.targets[0].copy_states["f0.dat"] == "committed"
+    assert recovered.targets[0].completed_files == 1
+    assert recovered.targets[0].copied_bytes == committed.stat().st_size
+    assert committed.read_bytes() == (src / "f0.dat").read_bytes()
+    assert not stage.exists()
+    reopened.close_all()
 
 
 def test_resume_repairs_corrupted_target(tmp_path):
@@ -63,24 +334,37 @@ def _backup_with_one_failure(tmp_path, monkeypatch):
     dst.mkdir()
     db = DatabaseService(db_path=tmp_path / "test.db")
     svc = BackupService(db_service=db, checksum_service=ChecksumService())
-    original = svc.checksum_service.copy_file_with_checksum
+    original = svc.checksum_service.copy_file_with_checksum_to_targets
 
     def failing_copy(
-        src_path, dest_path, algorithm=None, progress_callback=None, **kwargs
+        src_path,
+        destinations,
+        algorithm=None,
+        progress_callback=None,
+        cancel_check=None,
+        **kwargs,
     ):
         if "f1.dat" in str(src_path):
-            raise OSError("模拟拷贝失败")
+            from DITWorkstation.Models import ChecksumAlgorithm
+
+            checksum = svc.checksum_service.compute_file_checksum_fresh(
+                src_path, algorithm or ChecksumAlgorithm.XXHASH64
+            )
+            return checksum, dict.fromkeys(destinations, "模拟拷贝失败")
         from DITWorkstation.Models import ChecksumAlgorithm
 
         return original(
             src_path,
-            dest_path,
-            algorithm=algorithm or ChecksumAlgorithm.XXHASH64,
-            progress_callback=progress_callback,
+            destinations,
+            algorithm or ChecksumAlgorithm.XXHASH64,
+            progress_callback,
+            cancel_check,
             **kwargs,
         )
 
-    monkeypatch.setattr(svc.checksum_service, "copy_file_with_checksum", failing_copy)
+    monkeypatch.setattr(
+        svc.checksum_service, "copy_file_with_checksum_to_targets", failing_copy
+    )
     job = svc.create_backup_job(str(src), [str(dst)])
     result = svc.execute_backup(job, project_id="proj1")
     assert result.status == BackupStatus.FAILED
@@ -116,7 +400,7 @@ def test_retry_failed_files_only_retries_failures(tmp_path, monkeypatch):
     # 解除失败模拟
     monkeypatch.setattr(
         svc.checksum_service,
-        "copy_file_with_checksum",
+        "copy_file_with_checksum_to_targets",
         original,
     )
 
@@ -141,7 +425,9 @@ def test_retry_failed_files_only_retries_failures(tmp_path, monkeypatch):
 def test_retry_uses_persisted_snapshot_without_rescanning_source(tmp_path, monkeypatch):
     """重试有快照时不扫描整个介质，只检查失败文件当前是否仍可用。"""
     svc, _db, job, _dst, original = _backup_with_one_failure(tmp_path, monkeypatch)
-    monkeypatch.setattr(svc.checksum_service, "copy_file_with_checksum", original)
+    monkeypatch.setattr(
+        svc.checksum_service, "copy_file_with_checksum_to_targets", original
+    )
     monkeypatch.setattr(
         svc,
         "scan_source",
@@ -153,7 +439,7 @@ def test_retry_uses_persisted_snapshot_without_rescanning_source(tmp_path, monke
 
 
 def test_incremental_backup_skips_unchanged_files(tmp_path, monkeypatch):
-    """增量备份仅复制 mtime/大小发生变化的文件。"""
+    """增量备份复用已有目标内容，只有变化文件会被重新发布。"""
     src = _make_sources(tmp_path)
     dst = tmp_path / "dst"
     dst.mkdir()
@@ -167,13 +453,15 @@ def test_incremental_backup_skips_unchanged_files(tmp_path, monkeypatch):
     changed = src / "f1.dat"
     changed.write_bytes(os.urandom(10000))
     calls = []
-    original = svc.checksum_service.copy_file_with_checksum
+    original = svc.checksum_service.copy_file_with_checksum_to_targets
 
-    def tracking_copy(src_path, *args, **kwargs):
+    def tracking_copy(src_path, destinations, *args, **kwargs):
         calls.append(os.path.basename(src_path))
-        return original(src_path, *args, **kwargs)
+        return original(src_path, destinations, *args, **kwargs)
 
-    monkeypatch.setattr(svc.checksum_service, "copy_file_with_checksum", tracking_copy)
+    monkeypatch.setattr(
+        svc.checksum_service, "copy_file_with_checksum_to_targets", tracking_copy
+    )
 
     job = svc.create_incremental_backup_job(
         str(src), [str(dst)], project_id=project.project_id
@@ -181,7 +469,7 @@ def test_incremental_backup_skips_unchanged_files(tmp_path, monkeypatch):
     assert job.__dict__["_unchanged_files"] == 2
     result = svc.execute_backup(job, project_id=project.project_id)
     assert result.status == BackupStatus.COMPLETED
-    assert calls == ["f1.dat"]
+    assert sorted(calls) == ["f0.dat", "f1.dat", "f2.dat"]
 
 
 def test_retry_missing_job_returns_none(tmp_path):

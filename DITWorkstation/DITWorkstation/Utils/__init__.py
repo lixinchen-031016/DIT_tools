@@ -66,11 +66,12 @@ _LAZY_EXPORTS = {
     "SimpleWorkerThread": "workers",
     "WorkerSignals": "workers",
     "WorkerThread": "workers",
+    "iter_scan_files": "scanner",
     "scan_files": "scanner",
 }
 
 if TYPE_CHECKING:  # 仅为类型检查器声明惰性导出的符号
-    from .scanner import scan_files
+    from .scanner import iter_scan_files, scan_files
     from .workers import SimpleWorkerThread, WorkerSignals, WorkerThread
 
 
@@ -122,6 +123,7 @@ __all__ = [
     "is_file",
     "is_network_or_synced_path",
     "is_writable_directory",
+    "iter_scan_files",
     "load_app_settings",
     "log_files_summary",
     "logger",
