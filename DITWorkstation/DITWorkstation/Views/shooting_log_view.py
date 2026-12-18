@@ -959,7 +959,6 @@ class ShootingLogView(RefreshOnShowView):
         """
         file_path = asset.file_path
 
-
         if not file_path or not Path(file_path).exists():
             QMessageBox.warning(self, "提示", f"素材文件不存在：\n{file_path}")
             return None

@@ -943,7 +943,9 @@ class BackupView(RefreshOnShowView):
         job_files = getattr(self.current_job, "_files_cache", None) or []
         file_sizes = [int(item.get("size", 0)) for item in job_files]
         mapped_files = [
-            item for item in job_files if isinstance(item, dict) and item.get("name_mapping")
+            item
+            for item in job_files
+            if isinstance(item, dict) and item.get("name_mapping")
         ]
         if mapped_files:
             self._log(

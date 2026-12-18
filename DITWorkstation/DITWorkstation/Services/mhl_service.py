@@ -233,7 +233,9 @@ def _find_mhl_file(root: Path, relative_path: Path) -> Path | None:
     """
     candidates = []
     for form in ("NFC", "NFD"):
-        candidate = Path(*[unicodedata.normalize(form, part) for part in relative_path.parts])
+        candidate = Path(
+            *[unicodedata.normalize(form, part) for part in relative_path.parts]
+        )
         if candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:

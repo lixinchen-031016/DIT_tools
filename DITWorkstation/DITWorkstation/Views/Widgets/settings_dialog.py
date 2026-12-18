@@ -871,9 +871,7 @@ class SettingsDialog(QDialog):
             )
 
     def _import_settings(self):
-        path = pick_open_file(
-            self, "导入设置", "", "JSON 文件 (*.json)"
-        )
+        path = pick_open_file(self, "导入设置", "", "JSON 文件 (*.json)")
         if not path:
             return
         reply = QMessageBox.question(
@@ -889,9 +887,8 @@ class SettingsDialog(QDialog):
             warnings = get_last_settings_warnings()
             message = "设置已导入。请重启应用以使更改生效。"
             if warnings:
-                message += (
-                    "\n\n以下外来平台/无效路径配置已忽略：\n"
-                    + "\n".join(f"· {item}" for item in warnings[:10])
+                message += "\n\n以下外来平台/无效路径配置已忽略：\n" + "\n".join(
+                    f"· {item}" for item in warnings[:10]
                 )
                 QMessageBox.warning(self, "导入完成（部分项已忽略）", message)
             else:

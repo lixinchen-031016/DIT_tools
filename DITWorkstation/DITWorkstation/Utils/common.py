@@ -512,9 +512,7 @@ def _quarantine_corrupt_settings(path: Path, reason: str) -> None:
         logger.warning(f"settings.json 无法读取，且隔离失败 {path}：{exc}")
 
 
-def _validate_settings(
-    settings: object, warnings: list[str] | None = None
-) -> dict:
+def _validate_settings(settings: object, warnings: list[str] | None = None) -> dict:
     """Validate the persisted settings envelope before application code consumes it.
 
     Unknown top-level keys remain for forward compatibility. Known sections must use
@@ -569,9 +567,7 @@ def _validate_config_path(
         return None
 
 
-def _validate_app_config(
-    app_config: dict, warnings: list[str] | None = None
-) -> dict:
+def _validate_app_config(app_config: dict, warnings: list[str] | None = None) -> dict:
     """Discard malformed known AppConfig values while retaining future fields."""
     validated = {}
     for key, value in app_config.items():
@@ -1069,9 +1065,7 @@ def _windows_select_in_explorer(path: str) -> bool:
             parse_display_name.restype = ctypes.c_long
         except (AttributeError, TypeError):
             pass
-        hr = parse_display_name(
-            path, None, ctypes.byref(pidl), 0, ctypes.byref(sfgao)
-        )
+        hr = parse_display_name(path, None, ctypes.byref(pidl), 0, ctypes.byref(sfgao))
         if hr != 0 or not pidl.value:
             return False
         try:

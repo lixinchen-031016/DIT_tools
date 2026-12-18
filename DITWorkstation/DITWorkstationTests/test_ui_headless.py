@@ -1152,9 +1152,7 @@ def test_import_view_picker_sets_workspace_path(tmp_dir, monkeypatch):
         picked = str(tmp_dir / "picked_ws")
         from DITWorkstation.Views import media_import_view
 
-        monkeypatch.setattr(
-            media_import_view, "pick_directory", lambda *a, **k: picked
-        )
+        monkeypatch.setattr(media_import_view, "pick_directory", lambda *a, **k: picked)
         view._on_pick_workspace_path()
         # 路径写回并持久化
         assert empty_ws.path == picked

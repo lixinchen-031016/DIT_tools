@@ -333,9 +333,7 @@ class BackupService:
         # 未提供单文件大小时以总量保守预检（UI 始终传入实际单文件大小列表）
         sizes_to_check = [total_bytes] if file_sizes is None else file_sizes
         oversized = [
-            int(size)
-            for size in sizes_to_check
-            if int(size) > _FAT32_MAX_FILE_BYTES
+            int(size) for size in sizes_to_check if int(size) > _FAT32_MAX_FILE_BYTES
         ]
         results = []
         for tp in target_paths:

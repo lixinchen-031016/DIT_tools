@@ -383,7 +383,9 @@ def test_archive_restore_ignores_foreign_base_path(db_service, tmp_path):
         str(archive), restore_files=False
     )
     assert result["project"].base_path == ""
-    assert any("base_path" in warning or "路径" in warning for warning in result["warnings"])
+    assert any(
+        "base_path" in warning or "路径" in warning for warning in result["warnings"]
+    )
 
 
 def test_theme_svg_temp_files_use_content_hash(tmp_path, monkeypatch):
@@ -604,7 +606,9 @@ def test_workspace_dialog_rejects_foreign_path(tmp_path, monkeypatch):
 
     warnings = []
     monkeypatch.setattr(
-        QMessageBox, "warning", staticmethod(lambda *args, **kwargs: warnings.append(args))
+        QMessageBox,
+        "warning",
+        staticmethod(lambda *args, **kwargs: warnings.append(args)),
     )
     foreign = r"C:\Old\Shoot" if os.name != "nt" else "/Volumes/Old/Shoot"
     ws = Workspace(workspace_id="ws-test", name="原工作区", path=str(tmp_path))

@@ -382,7 +382,11 @@ class ReportService:
                         f"{mapping.get('from', '')} → {mapping.get('to', '')}"
                         f"（{reasons or 'data_safety'}）"
                     )
-                    line = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    line = (
+                        line.replace("&", "&amp;")
+                        .replace("<", "&lt;")
+                        .replace(">", "&gt;")
+                    )
                     elements.append(Paragraph(line, mapping_style))
                 if len(mappings) > 50:
                     elements.append(

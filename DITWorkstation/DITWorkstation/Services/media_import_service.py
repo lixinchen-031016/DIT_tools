@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from DITWorkstation.App import config
 from DITWorkstation.Models import AssetType, ChecksumAlgorithm, MediaAsset
@@ -291,7 +292,7 @@ class MediaImportService:
                         shot=shot,
                         cancel_check=cancel_check,
                     )
-                    detail = {
+                    detail: dict[str, Any] = {
                         "path": file_path,
                         "status": "imported",
                         "asset_id": asset.asset_id,
@@ -371,9 +372,7 @@ class MediaImportService:
 
         # 按输入顺序稳定输出 details（并发完成顺序与输入顺序无关）
         details.sort(key=lambda d: order.get(d["path"], 0))
-        name_mappings = [
-            d["name_mapping"] for d in details if d.get("name_mapping")
-        ]
+        name_mappings = [d["name_mapping"] for d in details if d.get("name_mapping")]
 
         result = {
             "total": total,

@@ -60,7 +60,9 @@ def write_csv_rows(
     return count
 
 
-def _candidate_encodings(raw: bytes, encodings: tuple[str, ...] | None = None) -> tuple[str, ...]:
+def _candidate_encodings(
+    raw: bytes, encodings: tuple[str, ...] | None = None
+) -> tuple[str, ...]:
     """根据 BOM 调整候选编码顺序，避免 UTF-16/UTF-32 被误判为 UTF-8。"""
     if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
         detected = ("utf-32",)
