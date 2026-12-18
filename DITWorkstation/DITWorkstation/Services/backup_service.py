@@ -106,6 +106,9 @@ class BackupService:
                         "source_ctime_ns": stat.st_ctime_ns,
                     }
                 )
+        # 统一按相对路径排序：目录枚举顺序因文件系统/平台而异，排序后
+        # 同名冲突的去重后缀与清单顺序在各平台保持一致（映射可复现）。
+        files.sort(key=lambda item: item["relative"])
         seen: set[str] = set()
         for item_info in files:
             original_rel = item_info["relative"]

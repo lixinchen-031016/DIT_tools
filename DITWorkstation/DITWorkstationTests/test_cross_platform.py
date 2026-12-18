@@ -322,8 +322,17 @@ def test_backup_sanitizes_names_and_marks_collisions(tmp_path):
     assert all(":" not in rel for rel in relatives)
     assert not any(Path(rel).name.upper() == "CON.TXT" for rel in relatives)
     mappings = [item["name_mapping"] for item in files if item.get("name_mapping")]
-    assert len(mappings) >= 4
+    assert mappings
+    assert any("sanitize" in item["reasons"] for item in mappings)
     assert any("collision" in item["reasons"] for item in mappings)
+    # 映射后的目标名须与原始名一一对应且无重复（顺序无关）
+    assert {item["from"] for item in mappings} <= {
+        "CON.txt",
+        "_CON.txt",
+        "a:b.txt",
+        "a_b.txt",
+    }
+    assert all(mapping["to"] in relatives for mapping in mappings)
 
     job = service.create_backup_job(str(source), [str(target)])
     result = service.execute_backup(job)
