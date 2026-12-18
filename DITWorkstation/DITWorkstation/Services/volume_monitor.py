@@ -42,8 +42,9 @@ def list_volume_roots() -> list:
                 if not mask & (1 << index):
                     continue
                 drive = f"{letter}:\\"
-                # 排除远程映射盘和光驱，避免轮询无关卷。
-                if get_type(drive) == 3 and os.path.isdir(drive):
+                # DRIVE_REMOVABLE=2（读卡器/U 盘）、DRIVE_FIXED=3（内置/移动盘）；
+                # 排除远程映射盘(4)、光驱(5) 等，避免轮询无关卷。
+                if get_type(drive) in (2, 3) and os.path.isdir(drive):
                     roots.append(drive)
         except (AttributeError, OSError) as exc:
             logger.warning(f"枚举 Windows 驱动器失败: {exc}")

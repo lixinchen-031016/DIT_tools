@@ -5,7 +5,9 @@ import functools
 import json
 import logging
 import os
+import platform
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -178,6 +180,33 @@ def reserve_copy_path(directory: Path, name: str) -> Path:
             candidate = directory / f"{path.stem}_{index}{path.suffix}"
 
 
+def ensure_user_writable(path: str | Path) -> bool:
+    """确保文件对当前用户可写（两平台统一补写权限）。
+
+    存储卡/只读源盘的素材复制后可能继承只读位，导致工作区副本后续
+    重命名/删除失败。POSIX 补 S_IWUSR，Windows 清除只读属性。
+    """
+    try:
+        target = Path(path)
+        if os.name == "nt":
+            os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+        else:
+            mode = target.stat().st_mode
+            if not (mode & stat.S_IWUSR):
+                os.chmod(target, mode | stat.S_IWUSR)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def file_created_timestamp(stat_result) -> float:
+    """返回文件创建时间戳：macOS 优先 st_birthtime（st_ctime 是元数据变更）。"""
+    birthtime = getattr(stat_result, "st_birthtime", None)
+    if birthtime is not None:
+        return float(birthtime)
+    return float(stat_result.st_ctime)
+
+
 def sanitize_filename(filename: str) -> str:
     """清理文件名，移除非法字符（Windows 文件名规则，兼容各系统）。
 
@@ -212,16 +241,18 @@ def sanitize_filename(filename: str) -> str:
 
 
 def _is_path_under(path: Path, root: Path) -> bool:
-    """判断 path 是否位于 root 之下（大小写不敏感兜底）。"""
+    """判断 path 是否位于 root 之下（NFD/NFC + 大小写不敏感）。"""
     try:
         path.relative_to(root)
         return True
     except ValueError:
         pass
     try:
-        p = os.path.normcase(str(path))
-        r = os.path.normcase(str(root)).rstrip("/\\")
-        return bool(r) and (p == r or p.startswith(r + os.sep))
+        p = normalize_name_key(str(path).replace("\\", "/")).rstrip("/")
+        r = normalize_name_key(str(root).replace("\\", "/")).rstrip("/")
+        if not r:
+            return p.startswith("/")
+        return p == r or p.startswith(r + "/")
     except (OSError, ValueError):
         return False
 
@@ -396,6 +427,11 @@ def normalize_path(file_path: str) -> str:
     return unicodedata.normalize("NFC", resolved)
 
 
+def path_key(file_path: str | Path) -> str:
+    """DB 路径比较键：规范化路径后按平台 normcase（Windows 忽略大小写）。"""
+    return os.path.normcase(normalize_path(str(file_path)))
+
+
 def get_file_stem(file_path: str) -> str:
     """获取文件主干（不含扩展名）"""
     return Path(file_path).stem
@@ -443,6 +479,13 @@ _POSITIVE_INT_CONFIG_FIELDS = {
     "max_import_workers",
 }
 _settings_load_issue: str | None = None
+#: 最近一次设置载入/导入时被忽略的配置项提示（供 UI 展示）
+_settings_warnings: list[str] = []
+
+
+def get_last_settings_warnings() -> list[str]:
+    """返回最近一次加载/导入设置时产生的路径/字段忽略提示。"""
+    return list(_settings_warnings)
 
 
 def _corrupt_settings_path(path: Path) -> Path:
@@ -469,7 +512,9 @@ def _quarantine_corrupt_settings(path: Path, reason: str) -> None:
         logger.warning(f"settings.json 无法读取，且隔离失败 {path}：{exc}")
 
 
-def _validate_settings(settings: object) -> dict:
+def _validate_settings(
+    settings: object, warnings: list[str] | None = None
+) -> dict:
     """Validate the persisted settings envelope before application code consumes it.
 
     Unknown top-level keys remain for forward compatibility. Known sections must use
@@ -485,7 +530,7 @@ def _validate_settings(settings: object) -> dict:
         logger.warning("settings.json 的 app_config 不是对象，已回退为默认配置")
         validated.pop(_APP_SETTINGS_KEY, None)
     elif isinstance(app_config, dict):
-        validated[_APP_SETTINGS_KEY] = _validate_app_config(app_config)
+        validated[_APP_SETTINGS_KEY] = _validate_app_config(app_config, warnings)
 
     for key, value in list(validated.items()):
         if key.startswith(f"{_RECENT_PATHS_KEY}_"):
@@ -499,7 +544,34 @@ def _validate_settings(settings: object) -> dict:
     return validated
 
 
-def _validate_app_config(app_config: dict) -> dict:
+def _validate_config_path(
+    key: str, value: str, warnings: list[str] | None = None
+) -> str | None:
+    """校验路径配置是否为当前平台可用路径；无效时返回 None 并记录提示。"""
+    try:
+        parsed = local_path(value)
+        if key == "db_dir":
+            expanded = Path(value).expanduser()
+            if not parsed.is_absolute() or not expanded.is_absolute():
+                raise ValueError("db_dir 必须为绝对路径")
+        # 统一转为本机绝对路径字符串（保留原始相对 report/log 的兼容性）
+        if key == "db_dir":
+            return str(expanded)
+        return str(Path(value).expanduser()) if value.startswith("~") else str(parsed)
+    except (ValueError, OSError) as exc:
+        message = (
+            f"settings.json 的配置字段 {key} 路径不适用于当前平台，已忽略: "
+            f"{value!r}（{exc}）"
+        )
+        logger.warning(message)
+        if warnings is not None:
+            warnings.append(message)
+        return None
+
+
+def _validate_app_config(
+    app_config: dict, warnings: list[str] | None = None
+) -> dict:
     """Discard malformed known AppConfig values while retaining future fields."""
     validated = {}
     for key, value in app_config.items():
@@ -507,25 +579,34 @@ def _validate_app_config(app_config: dict) -> dict:
             validated[key] = value
             continue
         if key in _PATH_CONFIG_FIELDS:
-            valid = isinstance(value, str) or (
-                key == "thumbnail_cache_dir" and value is None
+            if key == "thumbnail_cache_dir" and value is None:
+                validated[key] = None
+                continue
+            if not isinstance(value, str):
+                message = f"settings.json 的配置字段 {key} 类型无效，已回退默认值"
+                logger.warning(message)
+                if warnings is not None:
+                    warnings.append(message)
+                continue
+            checked = _validate_config_path(key, value, warnings)
+            if checked is not None:
+                validated[key] = checked
+            continue
+        default = getattr(config, key)
+        if isinstance(default, bool):
+            valid = isinstance(value, bool)
+        elif isinstance(default, int):
+            valid = isinstance(value, int) and not isinstance(value, bool)
+            if key in _POSITIVE_INT_CONFIG_FIELDS:
+                valid = valid and value > 0
+        elif isinstance(default, str):
+            valid = isinstance(value, str)
+        elif isinstance(default, list):
+            valid = isinstance(value, list) and all(
+                isinstance(item, str) for item in value
             )
         else:
-            default = getattr(config, key)
-            if isinstance(default, bool):
-                valid = isinstance(value, bool)
-            elif isinstance(default, int):
-                valid = isinstance(value, int) and not isinstance(value, bool)
-                if key in _POSITIVE_INT_CONFIG_FIELDS:
-                    valid = valid and value > 0
-            elif isinstance(default, str):
-                valid = isinstance(value, str)
-            elif isinstance(default, list):
-                valid = isinstance(value, list) and all(
-                    isinstance(item, str) for item in value
-                )
-            else:
-                valid = True
+            valid = True
         if valid:
             validated[key] = value
         else:
@@ -553,7 +634,11 @@ def _load_settings() -> dict:
         return {}
     try:
         with open(path, encoding="utf-8") as f:
-            return _validate_settings(json.load(f))
+            load_warnings: list[str] = []
+            validated = _validate_settings(json.load(f), load_warnings)
+            if load_warnings:
+                _settings_warnings[:] = load_warnings
+            return validated
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         _quarantine_corrupt_settings(path, str(exc))
         return {}
@@ -628,10 +713,12 @@ def import_settings(source_path: str | Path, *, merge: bool = True) -> bool:
     ``merge=True`` keeps local settings not mentioned by the imported file and
     recursively merges mapping sections such as ``app_config``.
     """
+    imported_warnings: list[str] = []
+    _settings_warnings.clear()
     try:
         source = Path(source_path)
         with open(source, encoding="utf-8") as file:
-            imported = _validate_settings(json.load(file))
+            imported = _validate_settings(json.load(file), imported_warnings)
     except (
         OSError,
         UnicodeDecodeError,
@@ -642,7 +729,10 @@ def import_settings(source_path: str | Path, *, merge: bool = True) -> bool:
         logger.warning(f"导入设置失败 {source_path}: {exc}")
         return False
     settings = _merge_settings(_load_settings(), imported) if merge else imported
-    return _save_settings(settings)
+    result = _save_settings(settings)
+    _settings_warnings.clear()
+    _settings_warnings.extend(imported_warnings)
+    return result
 
 
 def add_recent_path(path: str, category: str = "default"):
@@ -748,7 +838,10 @@ def apply_saved_config():
     for key, value in load_app_settings().items():
         if hasattr(config, key):
             if key in _PATH_FIELDS and isinstance(value, str):
-                value = Path(value)
+                checked = _validate_config_path(key, value, _settings_warnings)
+                if checked is None:
+                    continue
+                value = Path(checked)
             setattr(config, key, value)
     from DITWorkstation.App.feature_flags import get_usage_mode
 
@@ -843,6 +936,10 @@ def pick_directory(
 
     Returns: 选中的目录路径，未选择或取消返回空字符串。
     """
+    from DITWorkstation.App import documents_dir
+
+    if not start_path:
+        start_path = str(documents_dir())
     recent = get_recent_paths(category)
     # 如果有最近路径，先弹出选择对话框
     if recent:
@@ -896,6 +993,13 @@ def pick_save_file(
 
     from PySide6.QtWidgets import QFileDialog
 
+    from DITWorkstation.App import documents_dir
+
+    if not start_path:
+        start_path = str(documents_dir())
+    elif Path(start_path).parent == Path("."):
+        # 仅传文件名时默认保存到用户「文档」目录
+        start_path = str(documents_dir() / start_path)
     options = (
         QFileDialog.Option.DontUseNativeDialog
         if getattr(sys, "frozen", False)
@@ -928,6 +1032,10 @@ def pick_open_file(
 
     from PySide6.QtWidgets import QFileDialog
 
+    from DITWorkstation.App import documents_dir
+
+    if not start_path:
+        start_path = str(documents_dir())
     options = (
         QFileDialog.Option.DontUseNativeDialog
         if getattr(sys, "frozen", False)
@@ -937,6 +1045,53 @@ def pick_open_file(
         parent, title, start_path, filter_str, "", options
     )
     return path or ""
+
+
+def _windows_select_in_explorer(path: str) -> bool:
+    """调用 SHOpenFolderAndSelectItems 在资源管理器中打开并选中目标。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        pidl = ctypes.c_void_p()
+        sfgao = wintypes.ULONG()
+        parse_display_name = shell32.SHParseDisplayName
+        try:
+            parse_display_name.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                wintypes.ULONG,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            parse_display_name.restype = ctypes.c_long
+        except (AttributeError, TypeError):
+            pass
+        hr = parse_display_name(
+            path, None, ctypes.byref(pidl), 0, ctypes.byref(sfgao)
+        )
+        if hr != 0 or not pidl.value:
+            return False
+        try:
+            open_and_select = shell32.SHOpenFolderAndSelectItems
+            try:
+                open_and_select.argtypes = [
+                    ctypes.c_void_p,
+                    wintypes.UINT,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                ]
+                open_and_select.restype = ctypes.c_long
+            except (AttributeError, TypeError):
+                pass
+            hr = open_and_select(pidl, 0, None, 0)
+            return hr == 0
+        finally:
+            ole32.CoTaskMemFree(pidl)
+    except Exception:
+        return False
 
 
 def open_in_file_manager(path: str) -> bool:
@@ -959,13 +1114,15 @@ def open_in_file_manager(path: str) -> bool:
         if sys.platform == "darwin":
             subprocess.Popen(["open", dir_path])
         elif sys.platform == "win32":
-            # explorer /select,<file> 可同时打开目录并选中文件
+            # 优先使用 Shell API 选中文件（支持特殊字符/长路径），失败回退 explorer
+            opened = False
             if target.is_file():
-                # 逗号需与路径同参数（/select,C:\path），Windows 资源管理器
-                # 按参数拼接，拆开会丢失选择文件行为
-                subprocess.Popen(["explorer", f"/select,{target}"])
-            else:
-                subprocess.Popen(["explorer", dir_path])
+                opened = _windows_select_in_explorer(str(target))
+            if not opened:
+                if target.is_file():
+                    subprocess.Popen(["explorer", f"/select,{target}"])
+                else:
+                    subprocess.Popen(["explorer", dir_path])
         else:
             subprocess.Popen(["xdg-open", dir_path])
         return True
@@ -1321,10 +1478,47 @@ _FRIENDLY_ERROR_MAP = {
 }
 
 
+def _is_permission_error(exc: BaseException, message: str = "") -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    errno = getattr(exc, "errno", None)
+    if errno in (1, 13):
+        return True
+    text = message or str(exc)
+    return any(
+        token in text
+        for token in (
+            "Operation not permitted",
+            "Permission denied",
+            "Errno 1]",
+            "Errno 13]",
+            "权限",
+        )
+    )
+
+
+def format_exception_message(exc: BaseException) -> str:
+    """把异常转为可展示文本；macOS TCC 权限错误附加授权指引。"""
+    message = str(exc) or type(exc).__name__
+    if platform.system() == "Darwin" and _is_permission_error(exc, message):
+        hint = (
+            "macOS 权限提示：请在「系统设置 → 隐私与安全性 → 文件与文件夹 / "
+            "完全磁盘访问权限」中允许本应用访问该位置后重试。"
+        )
+        if hint not in message:
+            message = f"{message}\n{hint}"
+    return message
+
+
 def _friendly_message(e: Exception, error_title: str) -> str:
     """根据异常类型返回友好文案，未命中则返回通用文案。"""
     for exc_type, msg in _FRIENDLY_ERROR_MAP.items():
         if isinstance(e, exc_type):
+            if exc_type is PermissionError and platform.system() == "Darwin":
+                msg += (
+                    "\n  · macOS TCC：在「系统设置 → 隐私与安全性 → "
+                    "文件与文件夹 / 完全磁盘访问权限」中授权后重试"
+                )
             return f"{msg}\n\n（技术细节：{type(e).__name__}: {e}）"
     # 通用兜底
     return f"{error_title}。\n\n详细信息：\n{type(e).__name__}: {e}"

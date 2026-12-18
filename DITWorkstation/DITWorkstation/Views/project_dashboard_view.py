@@ -749,6 +749,8 @@ class ProjectDashboardView(RefreshOnShowView):
             lines.append(f"⚠ 归档中缺失文件：{result['missing_files']} 个")
         if result["mismatches"]:
             lines.append(f"❌ 校验和不一致：{len(result['mismatches'])} 个")
+        if result.get("warnings"):
+            lines.append("⚠ " + "\n⚠ ".join(result["warnings"][:5]))
         QMessageBox.information(self, "恢复完成", "\n".join(lines))
 
         # 切换到恢复的项目并刷新

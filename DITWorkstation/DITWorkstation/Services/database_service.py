@@ -38,7 +38,7 @@ from DITWorkstation.Services.repositories.template_repository import TemplateRep
 from DITWorkstation.Services.repositories.workspace_repository import (
     WorkspaceRepository,
 )
-from DITWorkstation.Utils import logger, now_local
+from DITWorkstation.Utils import is_network_or_synced_path, logger, now_local
 
 
 def _chunked(seq, size):
@@ -65,6 +65,16 @@ class DatabaseService:
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or config.db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # 网络盘/云同步目录上 SQLite WAL 可能不可靠（锁冲突/同步冲突）：
+        # 自动降级为 DELETE 日志模式并记录风险原因。
+        risky, risk_reason = is_network_or_synced_path(self.db_path)
+        self.network_path_risky = bool(risky)
+        self.journal_mode = "DELETE" if risky else "WAL"
+        if risky:
+            logger.warning(
+                f"数据库位于{risk_reason}（{self.db_path}），"
+                "已禁用 SQLite WAL 并回退 DELETE 日志模式以降低锁/同步风险"
+            )
         # 线程级连接池：每个线程复用同一连接，避免高频操作反复建连 + 重复设置 PRAGMA
         self._conns: dict = {}
         self._conns_lock = threading.Lock()
@@ -91,8 +101,10 @@ class DatabaseService:
         conn.row_factory = sqlite3.Row
         # 外键约束必须在每条连接上启用，SQLite 默认关闭该选项。
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(f"PRAGMA journal_mode={self.journal_mode}")
+        conn.execute(
+            f"PRAGMA synchronous={'NORMAL' if self.journal_mode == 'WAL' else 'FULL'}"
+        )
         conn.execute("PRAGMA cache_size=-20000")
         # WAL 模式下允许多读 + 单写；主线程与 worker 线程并发写时，
         # busy_timeout 让第二个写者等待 5 秒而非立即抛 SQLITE_BUSY，

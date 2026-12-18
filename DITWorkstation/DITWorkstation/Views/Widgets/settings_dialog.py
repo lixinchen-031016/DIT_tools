@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -43,6 +42,7 @@ from DITWorkstation.Utils import (
     export_settings,
     format_size,
     get_db_service,
+    get_last_settings_warnings,
     get_thumbnail_service,
     import_settings,
     is_network_or_synced_path,
@@ -50,6 +50,7 @@ from DITWorkstation.Utils import (
     logger,
     open_in_file_manager,
     pick_directory,
+    pick_open_file,
     pick_save_file,
     save_app_settings,
 )
@@ -852,9 +853,13 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "清理完成", f"已清空 {count} 条最近路径记录")
 
     def _export_settings(self):
-        default_path = str(Path.home() / "DITWorkstation_settings.json")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出设置", default_path, "JSON 文件 (*.json)"
+        # 仅传文件名：pick_save_file 默认定位到用户「文档」目录
+        path = pick_save_file(
+            self,
+            "导出设置",
+            "DITWorkstation_settings.json",
+            "JSON 文件 (*.json)",
+            default_suffix="json",
         )
         if not path:
             return
@@ -866,8 +871,8 @@ class SettingsDialog(QDialog):
             )
 
     def _import_settings(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入设置", str(Path.home()), "JSON 文件 (*.json)"
+        path = pick_open_file(
+            self, "导入设置", "", "JSON 文件 (*.json)"
         )
         if not path:
             return
@@ -881,9 +886,16 @@ class SettingsDialog(QDialog):
         if reply != QMessageBox.Yes:
             return
         if import_settings(path, merge=True):
-            QMessageBox.information(
-                self, "导入成功", "设置已导入。请重启应用以使更改生效。"
-            )
+            warnings = get_last_settings_warnings()
+            message = "设置已导入。请重启应用以使更改生效。"
+            if warnings:
+                message += (
+                    "\n\n以下外来平台/无效路径配置已忽略：\n"
+                    + "\n".join(f"· {item}" for item in warnings[:10])
+                )
+                QMessageBox.warning(self, "导入完成（部分项已忽略）", message)
+            else:
+                QMessageBox.information(self, "导入成功", message)
         else:
             QMessageBox.warning(
                 self, "导入失败", "文件不是有效的设置 JSON，或无法保存导入结果。"

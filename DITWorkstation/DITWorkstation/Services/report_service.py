@@ -67,8 +67,74 @@ class ReportService:
         self._font_registered = True
         logger.warning("未找到系统中文字体，使用 ReportLab CID 字体 STSong-Light")
 
+    @staticmethod
+    def _font_search_dirs(system: str) -> list[Path]:
+        """各平台中文字体的常见根目录（用于动态查找新版系统字体）。"""
+        home = Path.home()
+        if system == "Darwin":
+            return [
+                Path("/System/Library/Fonts"),
+                Path("/System/Library/Fonts/Supplemental"),
+                Path("/Library/Fonts"),
+                home / "Library" / "Fonts",
+            ]
+        if system == "Windows":
+            windir = Path(os.environ.get("WINDIR", "C:/Windows"))
+            local = os.environ.get("LOCALAPPDATA")
+            dirs = [windir / "Fonts"]
+            if local:
+                dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+            return dirs
+        if system == "Linux":
+            return [
+                Path("/usr/share/fonts"),
+                Path("/usr/local/share/fonts"),
+                home / ".local" / "share" / "fonts",
+                home / ".fonts",
+            ]
+        return []
+
+    @classmethod
+    def _discover_font_paths(cls, system: str) -> list[str]:
+        """在常见字体目录中按中文字体关键字动态查找字体文件。"""
+        keywords = (
+            "pingfang",
+            "hiragino",
+            "stheiti",
+            "songti",
+            "heiti",
+            "msyh",
+            "simsun",
+            "simhei",
+            "yahei",
+            "notosanscjk",
+            "notosanssc",
+            "sourcehansans",
+            "wqy",
+            "wenquanyi",
+            "droid sans fallback",
+            "arial unicode",
+            "arialunicode",
+            "stheitilight",
+        )
+        discovered: list[str] = []
+        for base in cls._font_search_dirs(system):
+            if not base.is_dir():
+                continue
+            for root, dirs, files in os.walk(base):
+                depth = len(Path(root).relative_to(base).parts)
+                if depth >= 3:
+                    dirs[:] = []
+                for name in sorted(files):
+                    lower = name.lower()
+                    if not lower.endswith((".ttc", ".ttf", ".otf")):
+                        continue
+                    if any(keyword in lower.replace(" ", "") for keyword in keywords):
+                        discovered.append(str(Path(root) / name))
+        return discovered
+
     def _get_system_font_paths(self) -> list[str]:
-        """获取系统字体路径（跨平台）"""
+        """获取系统字体路径（跨平台，优先常见路径 + 动态查找兜底）"""
         system = platform.system()
         font_paths = []
 
@@ -83,11 +149,12 @@ class ReportService:
                 ]
             )
         elif system == "Windows":
+            windir = Path(os.environ.get("WINDIR", "C:/Windows"))
             font_paths.extend(
                 [
-                    "C:/Windows/Fonts/msyh.ttc",
-                    "C:/Windows/Fonts/simsun.ttc",
-                    "C:/Windows/Fonts/arialuni.ttf",
+                    str(windir / "Fonts" / "msyh.ttc"),
+                    str(windir / "Fonts" / "simsun.ttc"),
+                    str(windir / "Fonts" / "arialuni.ttf"),
                 ]
             )
         elif system == "Linux":
@@ -102,6 +169,9 @@ class ReportService:
         else:
             font_paths.append("Helvetica")
 
+        for discovered in self._discover_font_paths(system):
+            if discovered not in font_paths:
+                font_paths.append(discovered)
         return font_paths
 
     @staticmethod
@@ -144,7 +214,7 @@ class ReportService:
             ReportService._safe_datetime(record.get("created_at")) or now_local()
         )
         completed_at = ReportService._safe_datetime(record.get("completed_at"))
-        return BackupJob(
+        job = BackupJob(
             job_id=record.get("job_id", "unknown"),
             source_path=record.get("source_path", ""),
             targets=targets,
@@ -155,6 +225,8 @@ class ReportService:
             created_at=created_at,
             completed_at=completed_at,
         )
+        job.__dict__["_files_cache"] = list(record.get("file_snapshots", []) or [])
+        return job
 
     @staticmethod
     def _safe_datetime(value) -> datetime | None:
@@ -287,6 +359,35 @@ class ReportService:
                 )
                 elements.append(Spacer(1, 3 * mm))
                 elements.append(t2)
+
+            mappings = [
+                item["name_mapping"]
+                for item in (getattr(job, "_files_cache", []) or [])
+                if isinstance(item, dict) and item.get("name_mapping")
+            ]
+            if mappings:
+                elements.append(Spacer(1, 3 * mm))
+                elements.append(
+                    Paragraph("跨平台文件名映射（已自动安全化/去重）", heading_style)
+                )
+                mapping_style = ParagraphStyle(
+                    "MappingNote",
+                    parent=styles["BodyText"],
+                    fontName=self._chinese_font_name,
+                    fontSize=8,
+                )
+                for mapping in mappings[:50]:
+                    reasons = "/".join(mapping.get("reasons", []))
+                    line = (
+                        f"{mapping.get('from', '')} → {mapping.get('to', '')}"
+                        f"（{reasons or 'data_safety'}）"
+                    )
+                    line = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    elements.append(Paragraph(line, mapping_style))
+                if len(mappings) > 50:
+                    elements.append(
+                        Paragraph(f"… 共 {len(mappings)} 个映射", mapping_style)
+                    )
 
             elements.append(Spacer(1, 6 * mm))
 

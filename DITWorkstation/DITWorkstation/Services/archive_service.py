@@ -23,7 +23,12 @@ from DITWorkstation.Utils import (
     now_local,
     sanitize_filename,
 )
-from DITWorkstation.Utils.common import normalize_name_key, portable_relative_path
+from DITWorkstation.Utils.common import (
+    ensure_user_writable,
+    local_path,
+    normalize_name_key,
+    portable_relative_path,
+)
 
 _ARCHIVE_VERSION = 1
 _MANIFEST = "manifest.json"
@@ -291,6 +296,7 @@ class ArchiveService:
         archive = Path(archive_path)
         if not archive.is_file():
             raise FileNotFoundError(f"归档文件不存在: {archive_path}")
+        warnings: list[str] = []
 
         with zipfile.ZipFile(archive) as zf:
             names = zf.namelist()
@@ -375,6 +381,7 @@ class ArchiveService:
                                     f"还原目标已存在，未覆盖: {target}"
                                 )
                             os.replace(str(stage_target), str(target))
+                            ensure_user_writable(target)
                             committed_files.append(target)
                             file_map[member_name] = str(target)
                     except Exception:
@@ -386,7 +393,7 @@ class ArchiveService:
                 with self.db_service.transaction():
                     old_name = manifest["project"].get("name", "恢复项目")
                     project = self._create_restored_project(
-                        old_name, manifest["project"], workspace_id
+                        old_name, manifest["project"], workspace_id, warnings
                     )
 
                     old_log_to_new = {}
@@ -496,6 +503,7 @@ class ArchiveService:
             "restored_files": restored_files,
             "missing_files": missing_files,
             "mismatches": mismatches,
+            "warnings": warnings,
         }
 
     @staticmethod
@@ -554,7 +562,11 @@ class ArchiveService:
             return ChecksumAlgorithm.XXHASH64
 
     def _create_restored_project(
-        self, old_name: str, project_info: dict, workspace_id: str | None
+        self,
+        old_name: str,
+        project_info: dict,
+        workspace_id: str | None,
+        warnings: list[str] | None = None,
     ) -> Project:
         """创建恢复后的项目；重名时自动追加时间戳后缀避免混淆。"""
         db_service = self.db_service
@@ -569,10 +581,22 @@ class ArchiveService:
         if name in existing:
             name = f"{old_name} (恢复 {now_local().strftime('%Y%m%d%H%M%S')})"
         desc = project_info.get("description", "")
+        base_path = str(project_info.get("base_path", "") or "")
+        if base_path:
+            try:
+                local_path(base_path)
+            except ValueError as exc:
+                message = (
+                    f"归档中的项目路径不适用于当前平台，已忽略: {base_path!r}（{exc}）"
+                )
+                logger.warning(message)
+                if warnings is not None:
+                    warnings.append(message)
+                base_path = ""
         return db_service.create_project(
             name=name,
             description=f"{desc}\n（由归档恢复）" if desc else "由归档恢复",
-            base_path=project_info.get("base_path", ""),
+            base_path=base_path,
             workspace_id=ws_id,
         )
 

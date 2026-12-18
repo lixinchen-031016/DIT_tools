@@ -1,11 +1,16 @@
 """Read-side media asset persistence operations."""
 
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from DITWorkstation.Models import MediaAsset, OperationResult, OperationStatus
-from DITWorkstation.Utils import logger, normalize_path
+from DITWorkstation.Utils import logger, normalize_path, path_key
+
+#: Windows 路径不区分大小写；SQLite 默认区分，需要显式 NOCASE 匹配。
+_PATH_EQ = "file_path COLLATE NOCASE = ?" if os.name == "nt" else "file_path = ?"
+_PATH_COL = "file_path COLLATE NOCASE" if os.name == "nt" else "file_path"
 
 from .base_repository import BaseRepository
 from .field_registry import MEDIA_ASSET_FIELDS, build_update_clause
@@ -355,7 +360,7 @@ class AssetRepository(BaseRepository):
                             f"素材不存在或不属于项目: {asset_id}",
                         )
                     conflict = conn.execute(
-                        "SELECT asset_id FROM media_assets WHERE project_id = ? AND file_path = ? AND asset_id != ?",
+                        f"SELECT asset_id FROM media_assets WHERE project_id = ? AND {_PATH_EQ} AND asset_id != ?",
                         (project_id, new_path, asset_id),
                     ).fetchone()
                     if conflict is not None:
@@ -497,22 +502,22 @@ class AssetRepository(BaseRepository):
     def exists_by_path(self, project_id: str, file_path: str) -> bool:
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND file_path = ?",
-                (project_id, normalize_path(file_path)),
+                f"SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND {_PATH_EQ}",
+                (project_id, path_key(file_path)),
             ).fetchone()
         return row[0] > 0
 
     def existing_paths(self, project_id: str, file_paths: list[str]) -> set[str]:
         if not file_paths:
             return set()
-        keys = {normalize_path(file_path) for file_path in file_paths}
+        keys = {path_key(file_path) for file_path in file_paths}
         existing = set()
         with self._connection() as conn:
             for chunk in self._chunks(sorted(keys)):
                 placeholders = ",".join("?" * len(chunk))
                 rows = conn.execute(
                     "SELECT file_path FROM media_assets "
-                    f"WHERE project_id = ? AND file_path IN ({placeholders})",
+                    f"WHERE project_id = ? AND {_PATH_COL} IN ({placeholders})",
                     (project_id, *chunk),
                 ).fetchall()
                 existing.update(row["file_path"] for row in rows)
@@ -521,8 +526,8 @@ class AssetRepository(BaseRepository):
     def log_id_by_path(self, file_path: str) -> str | None:
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT log_id FROM media_assets WHERE file_path = ?",
-                (normalize_path(file_path),),
+                f"SELECT log_id FROM media_assets WHERE {_PATH_EQ}",
+                (path_key(file_path),),
             ).fetchone()
         return row["log_id"] if row else None
 
@@ -594,7 +599,8 @@ class AssetRepository(BaseRepository):
         try:
             with self._transaction() as conn:
                 row = conn.execute(
-                    "SELECT asset_id FROM media_assets WHERE file_path = ?", (old_key,)
+                    f"SELECT asset_id FROM media_assets WHERE {_PATH_EQ}",
+                    (path_key(old_key),),
                 ).fetchone()
                 if not row:
                     return False
@@ -791,20 +797,20 @@ class AssetRepository(BaseRepository):
         if not file_paths or not target_path:
             return 0
         try:
-            keys = list(dict.fromkeys(normalize_path(path) for path in file_paths))
+            keys = list(dict.fromkeys(path_key(path) for path in file_paths))
             with self._transaction() as conn:
                 rows_by_path = {}
                 for chunk in self._chunks(keys):
                     placeholders = ",".join("?" * len(chunk))
                     query = (
                         "SELECT asset_id, file_path, backup_locations FROM media_assets "
-                        + f"WHERE file_path IN ({placeholders})"
+                        + f"WHERE {_PATH_COL} IN ({placeholders})"
                     )
                     params = (*chunk, project_id) if project_id else chunk
                     if project_id:
                         query += " AND project_id = ?"
                     for row in conn.execute(query, params).fetchall():
-                        rows_by_path.setdefault(row["file_path"], row)
+                        rows_by_path.setdefault(path_key(row["file_path"]), row)
                 updated = 0
                 for path in keys:
                     row = rows_by_path.get(path)

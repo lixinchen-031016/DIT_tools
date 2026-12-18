@@ -10,12 +10,11 @@ CSV 列（英文列头，兼容中文字段别名）：
     shutter_speed, notes
 """
 
-import csv
 from pathlib import Path
 from typing import Literal
 
 from DITWorkstation.Models import ShootingLog
-from DITWorkstation.Services.csv_export import write_csv_rows
+from DITWorkstation.Services.csv_export import read_csv_rows, write_csv_rows
 from DITWorkstation.Utils import logger, now_local
 
 # 业务键：场景+镜头+镜次 唯一
@@ -102,15 +101,8 @@ def export_logs_csv(logs: list, target_path: str) -> bool:
 
 
 def _read_csv_rows(path: Path) -> tuple[list[dict], str | None]:
-    """读取 CSV（自动识别 utf-8-sig / utf-8 / gbk）。"""
-    last_error = None
-    for encoding in ("utf-8-sig", "utf-8", "gbk"):
-        try:
-            with open(path, encoding=encoding, newline="") as fh:
-                return list(csv.DictReader(fh)), None
-        except (UnicodeDecodeError, OSError, KeyError) as exc:
-            last_error = str(exc)
-    return [], (last_error or "无法解析 CSV")
+    """读取 CSV（多维编码自动识别：BOM/UTF-8/GB18030/GBK/Big5/CP1252）。"""
+    return read_csv_rows(path)
 
 
 def import_logs_csv(

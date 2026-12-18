@@ -5,8 +5,20 @@
 各自实现一套写文件循环。
 """
 
+import codecs
 import csv
+import io
 from pathlib import Path
+
+#: CSV 读取时的候选编码（按优先级）；覆盖 Excel 在中文 Windows/macOS 导出的常见编码
+CSV_READ_ENCODINGS = (
+    "utf-8-sig",
+    "utf-8",
+    "gb18030",
+    "gbk",
+    "big5",
+    "cp1252",
+)
 
 
 def write_csv_rows(
@@ -46,3 +58,47 @@ def write_csv_rows(
             if progress_callback:
                 progress_callback(count, row)
     return count
+
+
+def _candidate_encodings(raw: bytes, encodings: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    """根据 BOM 调整候选编码顺序，避免 UTF-16/UTF-32 被误判为 UTF-8。"""
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        detected = ("utf-32",)
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        detected = ("utf-16",)
+    elif raw.startswith(codecs.BOM_UTF8):
+        detected = ("utf-8-sig",)
+    else:
+        detected = ()
+    base = encodings or CSV_READ_ENCODINGS
+    return tuple(dict.fromkeys((*detected, *base)))
+
+
+def read_csv_rows(
+    path: str | Path, *, encodings: tuple[str, ...] | None = None
+) -> tuple[list[dict], str | None]:
+    """自动识别多种编码读取 CSV（DictReader），返回 ``(rows, error)``。
+
+    优先依据 BOM 识别 UTF-8-SIG / UTF-16 / UTF-32，其余依次尝试
+    UTF-8、GB18030、GBK、Big5 与 CP1252，兼容 Windows Excel 与 macOS
+    导出的场记单/清单。
+    """
+    source = Path(path)
+    try:
+        raw = source.read_bytes()
+    except OSError as exc:
+        return [], str(exc)
+    last_error: str | None = None
+    for encoding in _candidate_encodings(raw, encodings):
+        try:
+            text = raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError) as exc:
+            last_error = f"{encoding}: {exc}"
+            continue
+        try:
+            rows = list(csv.DictReader(io.StringIO(text, newline="")))
+            return rows, None
+        except (csv.Error, TypeError, ValueError) as exc:
+            last_error = f"{encoding}: {exc}"
+            continue
+    return [], last_error or "无法解析 CSV"

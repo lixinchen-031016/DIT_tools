@@ -7,8 +7,13 @@ from pathlib import Path
 from DITWorkstation.App import config
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Services.checksum_service import ChecksumService
-from DITWorkstation.Utils import get_checksum_service, logger, normalize_name_key
-from DITWorkstation.Utils.common import reserve_copy_path
+from DITWorkstation.Utils import (
+    get_checksum_service,
+    logger,
+    normalize_name_key,
+    scan_files,
+)
+from DITWorkstation.Utils.common import reserve_copy_path, sanitize_filename
 
 
 class RawExtractionService:
@@ -34,14 +39,12 @@ class RawExtractionService:
         if not folder.exists():
             raise FileNotFoundError(f"文件夹不存在: {jpg_folder}")
 
-        jpg_files = []
-        extensions = (".jpg", ".jpeg")
-        for ext in extensions:
-            jpg_files.extend(folder.rglob(f"*{ext}"))
-            jpg_files.extend(folder.rglob(f"*{ext.upper()}"))
-
+        # 使用统一 scan_files：扩展名大小写不敏感匹配并天然避免
+        # 大小写不敏感文件系统上 rglob 小写+大写两次扫描产生重复条目。
+        jpg_files = scan_files(folder, (".jpg", ".jpeg"), recursive=True)
+        jpg_files = sorted(set(jpg_files))
         logger.info(f"扫描JPG文件夹完成: {jpg_folder}, 发现 {len(jpg_files)} 个文件")
-        return sorted(set(jpg_files))
+        return jpg_files
 
     def scan_raw_folder(self, raw_folder: str) -> dict[str, Path]:
         """
@@ -58,11 +61,9 @@ class RawExtractionService:
             raise FileNotFoundError(f"文件夹不存在: {raw_folder}")
 
         raw_index = {}
-        for ext in config.raw_extensions:
-            for f in folder.rglob(f"*{ext}"):
-                raw_index[normalize_name_key(f.stem)] = f
-            for f in folder.rglob(f"*{ext.upper()}"):
-                raw_index[normalize_name_key(f.stem)] = f
+        raw_files = scan_files(folder, config.raw_extensions, recursive=True)
+        for f in sorted(set(raw_files)):
+            raw_index[normalize_name_key(f.stem)] = f
 
         logger.info(
             f"扫描RAW文件夹完成: {raw_folder}, 建立索引 {len(raw_index)} 个文件"
@@ -314,8 +315,8 @@ class RawExtractionService:
         return results
 
     def _get_unique_dest(self, output: Path, raw_path: Path) -> Path:
-        """获取唯一的目标路径"""
-        return reserve_copy_path(output, raw_path.name)
+        """获取唯一的目标路径（文件名先做跨平台安全化）。"""
+        return reserve_copy_path(output, sanitize_filename(raw_path.name))
 
     def _is_cancelled(self) -> bool:
         """线程安全检查取消状态"""

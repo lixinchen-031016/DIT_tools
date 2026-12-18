@@ -1,9 +1,7 @@
 """媒体导入服务"""
 
 import json
-import os
 import shutil
-import stat
 import threading
 import uuid
 from collections.abc import Callable
@@ -23,7 +21,13 @@ from DITWorkstation.Utils import (
     now_local,
     scan_files,
 )
-from DITWorkstation.Utils.common import reserve_copy_path
+from DITWorkstation.Utils.common import (
+    ensure_user_writable,
+    file_created_timestamp,
+    path_key,
+    reserve_copy_path,
+    sanitize_filename,
+)
 
 
 class MediaImportService:
@@ -151,7 +155,7 @@ class MediaImportService:
             "suffix": path.suffix.lower(),
             "size": stat.st_size,
             "modified": datetime.fromtimestamp(stat.st_mtime),
-            "created": datetime.fromtimestamp(stat.st_ctime),
+            "created": datetime.fromtimestamp(file_created_timestamp(stat)),
             "asset_type": asset_type.value,
         }
 
@@ -204,8 +208,12 @@ class MediaImportService:
                 "details": [],
             }
 
-        # 批量查重：一次查询拿回全部已存在路径（N+1 优化）
-        existing_paths = self.db_service.existing_asset_paths(project_id, file_paths)
+        # 批量查重：一次查询拿回全部已存在路径（N+1 优化）；用平台路径比较键
+        # （Windows normcase 忽略大小写）避免仅大小写不同的路径重复入库。
+        existing_paths = {
+            path_key(item)
+            for item in self.db_service.existing_asset_paths(project_id, file_paths)
+        }
 
         dedup_lock = threading.Lock()
         assets: list[MediaAsset] = []
@@ -230,7 +238,7 @@ class MediaImportService:
                         },
                         None,
                     )
-                fp_key = normalize_path(str(path))
+                fp_key = path_key(str(path))
                 with dedup_lock:
                     if fp_key in existing_paths:
                         return (
@@ -248,6 +256,7 @@ class MediaImportService:
                     final_path = str(path)
                     is_copy = False
                     original_path = ""
+                    name_mapping = None
                     if copy_to_workspace:
                         if not workspace_dir:
                             raise ValueError("复制模式需要指定工作区目录")
@@ -257,6 +266,18 @@ class MediaImportService:
                         final_path = str(dest_path)
                         is_copy = True
                         original_path = str(path)
+                        if dest_path.name != path.name:
+                            sanitized_name = sanitize_filename(path.name)
+                            reasons = []
+                            if sanitized_name != path.name:
+                                reasons.append("sanitize")
+                            if dest_path.name != sanitized_name:
+                                reasons.append("collision")
+                            name_mapping = {
+                                "from": path.name,
+                                "to": dest_path.name,
+                                "reasons": reasons or ["data_safety"],
+                            }
 
                     asset = self._create_asset(
                         project_id=project_id,
@@ -270,15 +291,19 @@ class MediaImportService:
                         shot=shot,
                         cancel_check=cancel_check,
                     )
-                    return (
-                        "imported",
-                        {
-                            "path": file_path,
-                            "status": "imported",
-                            "asset_id": asset.asset_id,
-                        },
-                        asset,
-                    )
+                    detail = {
+                        "path": file_path,
+                        "status": "imported",
+                        "asset_id": asset.asset_id,
+                    }
+                    if name_mapping is not None:
+                        detail["name_mapping"] = name_mapping
+                        logger.warning(
+                            "导入文件名跨平台映射: "
+                            f"{path.name} -> {dest_path.name}"
+                            f"（{', '.join(name_mapping['reasons'])}）"
+                        )
+                    return ("imported", detail, asset)
                 except Exception:
                     with dedup_lock:
                         existing_paths.discard(fp_key)
@@ -346,6 +371,9 @@ class MediaImportService:
 
         # 按输入顺序稳定输出 details（并发完成顺序与输入顺序无关）
         details.sort(key=lambda d: order.get(d["path"], 0))
+        name_mappings = [
+            d["name_mapping"] for d in details if d.get("name_mapping")
+        ]
 
         result = {
             "total": total,
@@ -354,6 +382,7 @@ class MediaImportService:
             "failed": failed,
             "cancelled": cancelled,
             "details": details,
+            "name_mappings": name_mappings,
         }
 
         # 操作审计：记录本次导入结果（失败不影响导入本身）
@@ -361,6 +390,7 @@ class MediaImportService:
             self.db_service.record_operation(
                 "导入素材",
                 f"共 {total} 个，成功 {imported}，跳过 {skipped}，失败 {failed}"
+                + (f"，文件名映射 {len(name_mappings)} 个" if name_mappings else "")
                 + ("，已取消" if cancelled else ""),
                 project_id=project_id,
                 status="error" if failed else "success",
@@ -504,16 +534,17 @@ class MediaImportService:
             目标文件路径
         """
         workspace = Path(workspace_dir)
+        dest_name = sanitize_filename(source_path.name)
         with self._copy_lock:
-            # 锁内完成选名，避免并发导入同目录时唯一命名竞态
+            # 锁内完成选名（Windows 非法/保留名先映射，冲突自动追加序号），
+            # 避免并发导入同目录时唯一命名竞态
             workspace.mkdir(parents=True, exist_ok=True)
-            dest = reserve_copy_path(workspace, source_path.name)
+            dest = reserve_copy_path(workspace, dest_name)
         try:
             shutil.copy2(str(source_path), str(dest))
-            # Windows：copy2 会连同源文件的只读属性一起复制，存储卡/相机
-            # 文件常带只读位，导致工作区副本后续重命名/删除失败；清掉它
-            if os.name == "nt":
-                os.chmod(dest, stat.S_IREAD | stat.S_IWRITE)
+            # copy2 会连同源文件只读属性一起复制；两平台都补用户写权限，
+            # 避免工作区副本后续重命名/删除失败。
+            ensure_user_writable(dest)
         except Exception:
             # 拷贝失败时清理占位/半成品文件
             try:

@@ -644,8 +644,8 @@ class ShootingLogView(RefreshOnShowView):
         path = pick_save_file(
             self,
             "导出拍摄日志 CSV",
-            start_path=str(Path.home() / default_name),
-            filter_str="CSV 文件 (*.csv)",
+            default_name,
+            "CSV 文件 (*.csv)",
             default_suffix="csv",
         )
         if not path:
@@ -670,7 +670,7 @@ class ShootingLogView(RefreshOnShowView):
         path = pick_open_file(
             self,
             "导入拍摄日志 CSV",
-            str(Path.home()),
+            "",
             "CSV 文件 (*.csv);;所有文件 (*)",
         )
         if not path:
@@ -959,7 +959,6 @@ class ShootingLogView(RefreshOnShowView):
         """
         file_path = asset.file_path
 
-        from pathlib import Path
 
         if not file_path or not Path(file_path).exists():
             QMessageBox.warning(self, "提示", f"素材文件不存在：\n{file_path}")

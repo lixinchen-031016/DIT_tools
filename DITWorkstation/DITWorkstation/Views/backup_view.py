@@ -939,9 +939,19 @@ class BackupView(RefreshOnShowView):
             + (f"，关联项目 {project_id}" if project_id else "")
         )
 
-        # 磁盘空间预检：任一目标剩余空间不足则拒绝启动
+        # 磁盘空间预检：任一目标剩余空间不足 / FAT32 单文件 >4GiB 则拒绝启动
+        job_files = getattr(self.current_job, "_files_cache", None) or []
+        file_sizes = [int(item.get("size", 0)) for item in job_files]
+        mapped_files = [
+            item for item in job_files if isinstance(item, dict) and item.get("name_mapping")
+        ]
+        if mapped_files:
+            self._log(
+                f"（提示）{len(mapped_files)} 个文件名已按跨平台规则安全化/去重，"
+                "目标文件以映射后的名称为准"
+            )
         space_results = self.backup_service.check_target_space(
-            targets, self.current_job.total_bytes
+            targets, self.current_job.total_bytes, file_sizes=file_sizes
         )
         for r in space_results:
             state = "充足" if r["sufficient"] else "不足"
@@ -1229,6 +1239,18 @@ class BackupView(RefreshOnShowView):
                 f"({target.completed_files}/{target.total_files} 文件)"
             )
 
+        job_files = getattr(job, "_files_cache", None) or []
+        mappings = [
+            item["name_mapping"]
+            for item in job_files
+            if isinstance(item, dict) and item.get("name_mapping")
+        ]
+        for mapping in mappings[:20]:
+            self._log(
+                f"  · 文件名映射: {mapping.get('from')} -> {mapping.get('to')} "
+                f"（{'/'.join(mapping.get('reasons', []))}）"
+            )
+
         project_id = self._backup_project_id
         if project_id and job.status.value in ("completed", "partial"):
             self._post_backup_job = job
@@ -1313,7 +1335,17 @@ class BackupView(RefreshOnShowView):
             msg_box = QMessageBox(self)
             msg_box.setIcon(QMessageBox.Information)
             msg_box.setWindowTitle("备份完成")
-            msg_box.setText(f"备份完成！\n\n{status_text}")
+            mappings = [
+                item["name_mapping"]
+                for item in (getattr(job, "_files_cache", None) or [])
+                if isinstance(item, dict) and item.get("name_mapping")
+            ]
+            mapping_note = (
+                f"\n\n已按跨平台规则映射/去重 {len(mappings)} 个文件名（详见日志）。"
+                if mappings
+                else ""
+            )
+            msg_box.setText(f"备份完成！\n\n{status_text}{mapping_note}")
             goto_log_btn = None
             if is_enabled("shooting_log"):
                 goto_log_btn = msg_box.addButton("去拍摄日志", QMessageBox.AcceptRole)

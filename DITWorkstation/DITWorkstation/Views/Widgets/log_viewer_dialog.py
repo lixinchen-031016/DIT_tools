@@ -7,7 +7,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
-    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -22,7 +21,13 @@ from PySide6.QtWidgets import (
 
 from DITWorkstation.App import config
 from DITWorkstation.Services.csv_export import write_csv_rows
-from DITWorkstation.Utils import format_size, get_db_service, get_report_service, logger
+from DITWorkstation.Utils import (
+    format_size,
+    get_db_service,
+    get_report_service,
+    logger,
+    pick_save_file,
+)
 from DITWorkstation.Views.Styles.theme import (
     COLOR,
     FONT_SIZE,
@@ -354,8 +359,12 @@ class LogViewerDialog(QDialog):
         self.info_label.setText(f"关联 {object_type or '对象'} ID 已复制：{object_id}")
 
     def _export_operations(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出操作审计日志", "operation_audit.csv", "CSV 文件 (*.csv)"
+        path = pick_save_file(
+            self,
+            "导出操作审计日志",
+            "operation_audit.csv",
+            "CSV 文件 (*.csv)",
+            default_suffix="csv",
         )
         if not path:
             return
@@ -393,8 +402,12 @@ class LogViewerDialog(QDialog):
             self.info_label.setText(f"导出操作审计日志失败：{exc}")
 
     def _export_operations_pdf(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出审计报表", "audit_report.pdf", "PDF 文件 (*.pdf)"
+        path = pick_save_file(
+            self,
+            "导出审计报表",
+            "audit_report.pdf",
+            "PDF 文件 (*.pdf)",
+            default_suffix="pdf",
         )
         if not path:
             return

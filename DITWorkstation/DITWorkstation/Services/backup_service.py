@@ -1,6 +1,9 @@
 """安全拷贝与多重备份服务"""
 
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,6 +26,7 @@ from DITWorkstation.Models import (
 from DITWorkstation.Services.checksum_service import ChecksumService
 from DITWorkstation.Utils import (
     calculate_speed,
+    format_size,
     get_checksum_service,
     logger,
     now_local,
@@ -33,8 +37,12 @@ from DITWorkstation.Utils.common import (
     local_path,
     normalize_name_key,
     portable_relative_path,
+    sanitize_filename,
     stored_relative_path,
 )
+
+#: FAT32 单文件大小上限（4 GiB - 1 字节）
+_FAT32_MAX_FILE_BYTES = 4 * 1024**3 - 1
 
 
 class BackupService:
@@ -91,15 +99,48 @@ class BackupService:
                         "mtime_ns": stat.st_mtime_ns,
                     }
                 )
-        seen = set()
+        seen: set[str] = set()
         for item_info in files:
-            rel = item_info["relative"]
-            if Path(rel).as_posix() != portable_relative_path(rel).as_posix():
-                raise ValueError(f"源文件名包含路径分隔符: {rel}")
-            key = normalize_name_key(rel)
+            original_rel = item_info["relative"]
+            mapped_parts: list[str] = []
+            reasons: set[str] = set()
+            for part in original_rel.split("/"):
+                safe_part = sanitize_filename(part)
+                if safe_part != part:
+                    reasons.add("sanitize")
+                mapped_parts.append(safe_part)
+            mapped_rel = "/".join(mapped_parts)
+            # 映射后仍须满足通用跨平台相对路径约束（末段已由 sanitize 保证）
+            mapped_rel = portable_relative_path(mapped_rel).as_posix()
+            key = normalize_name_key(mapped_rel)
             if key in seen:
-                raise ValueError(f"备份文件名在目标系统可能重复: {rel}")
+                collision = Path(mapped_rel)
+                index = 1
+                while True:
+                    candidate = (
+                        collision.parent / f"{collision.stem}_{index}{collision.suffix}"
+                    ).as_posix()
+                    candidate_key = normalize_name_key(candidate)
+                    if candidate_key not in seen:
+                        mapped_rel = candidate
+                        key = candidate_key
+                        break
+                    index += 1
+                reasons.add("collision")
             seen.add(key)
+            if mapped_rel != original_rel:
+                item_info["relative"] = mapped_rel
+                item_info["sanitized_from"] = original_rel
+                info = {
+                    "from": original_rel,
+                    "to": mapped_rel,
+                    "reasons": sorted(reasons) or ["data_safety"],
+                }
+                item_info["name_mapping"] = info
+                logger.warning(
+                    "备份文件名跨平台映射: "
+                    f"{original_rel} -> {mapped_rel}（{', '.join(info['reasons'])}）"
+                )
         return files
 
     @staticmethod
@@ -212,20 +253,90 @@ class BackupService:
         job.__dict__["_unchanged_files"] = unchanged
         return job
 
+    @staticmethod
+    def _filesystem_type(path: str) -> str:
+        """尽力识别目标目录所在文件系统类型（小写）。失败返回空串。"""
+        try:
+            if os.name == "nt":
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                volume_path = ctypes.create_unicode_buffer(260)
+                if not kernel32.GetVolumePathNameW(str(path), volume_path, 260):
+                    return ""
+                fs_name = ctypes.create_unicode_buffer(64)
+                if not kernel32.GetVolumeInformationW(
+                    volume_path.value, None, 0, None, None, None, fs_name, 64
+                ):
+                    return ""
+                return fs_name.value.lower()
+            if sys.platform == "darwin":
+                target = str(Path(path).resolve())
+                result = subprocess.run(
+                    ["mount"], capture_output=True, text=True, timeout=3, check=False
+                )
+                best_mount = ""
+                best_type = ""
+                for line in result.stdout.splitlines():
+                    if " on " not in line or not line.rstrip().endswith(")"):
+                        continue
+                    _dev, rest = line.split(" on ", 1)
+                    mount_point, tail = rest.rsplit(" (", 1)
+                    fs_type = tail.rstrip(")").split(",", 1)[0].strip().lower()
+                    mp = mount_point.rstrip("/") or "/"
+                    if target == mp or target.startswith(mp.rstrip("/") + "/"):
+                        if len(mp) > len(best_mount):
+                            best_mount, best_type = mp, fs_type
+                return best_type
+            target = str(Path(path).resolve())
+            best_mount, best_type = "", ""
+            try:
+                with open("/proc/mounts", encoding="utf-8") as handle:
+                    for line in handle:
+                        fields = line.split()
+                        if len(fields) < 3:
+                            continue
+                        mp = fields[1].replace("\\040", " ").rstrip("/") or "/"
+                        if target == mp or target.startswith(mp.rstrip("/") + "/"):
+                            if len(mp) > len(best_mount):
+                                best_mount, best_type = mp, fields[2].lower()
+            except OSError:
+                return ""
+            return best_type
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return ""
+
+    @classmethod
+    def _is_fat32_path(cls, path: str) -> bool:
+        fs_type = cls._filesystem_type(path)
+        return fs_type in ("fat32", "vfat", "msdos", "fat")
+
     def check_target_space(
-        self, target_paths: list[str], total_bytes: int
+        self,
+        target_paths: list[str],
+        total_bytes: int,
+        file_sizes: list[int] | None = None,
     ) -> list[dict]:
-        """备份前检查各目标磁盘剩余空间是否足够。
+        """备份前检查各目标磁盘剩余空间与 FAT32 单文件大小上限。
 
         Args:
             target_paths: 备份目标目录列表
             total_bytes: 需要的空间（源文件总大小）
+            file_sizes: 可选，待备份单文件大小列表（用于预检 >4GiB FAT32 限制）
 
         Returns:
-            每个目标一项：{"path", "free", "needed", "sufficient", "error"}
-            - sufficient: free >= needed
-            - error: 目录不可达/磁盘查询失败时非空
+            每个目标一项：{"path", "free", "needed", "sufficient", "error",
+            "fat32", "oversized_files"}
+            - sufficient: 空间足够且无 FAT32 单文件超限
+            - error: 目录不可达/空间不足/FAT32 限制时非空
         """
+        # 未提供单文件大小时以总量保守预检（UI 始终传入实际单文件大小列表）
+        sizes_to_check = [total_bytes] if file_sizes is None else file_sizes
+        oversized = [
+            int(size)
+            for size in sizes_to_check
+            if int(size) > _FAT32_MAX_FILE_BYTES
+        ]
         results = []
         for tp in target_paths:
             try:
@@ -238,16 +349,32 @@ class BackupService:
                         "needed": total_bytes,
                         "sufficient": False,
                         "error": str(e),
+                        "fat32": False,
+                        "oversized_files": 0,
                     }
                 )
                 continue
+            is_fat32 = bool(oversized) and self._is_fat32_path(tp)
+            errors = []
+            if usage.free < total_bytes:
+                errors.append(
+                    f"剩余空间不足（需要 {format_size(total_bytes)}，"
+                    f"剩余 {format_size(usage.free)}）"
+                )
+            if is_fat32:
+                errors.append(
+                    f"FAT32 单文件上限 4 GiB：{len(oversized)} 个文件超限"
+                    f"（最大 {format_size(max(oversized))}）"
+                )
             results.append(
                 {
                     "path": tp,
                     "free": usage.free,
                     "needed": total_bytes,
-                    "sufficient": usage.free >= total_bytes,
-                    "error": "",
+                    "sufficient": not errors,
+                    "error": "；".join(errors),
+                    "fat32": is_fat32,
+                    "oversized_files": len(oversized) if is_fat32 else 0,
                 }
             )
         return results

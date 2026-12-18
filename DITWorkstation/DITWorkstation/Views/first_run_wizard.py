@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from DITWorkstation.App.feature_flags import is_personal_mode
 from DITWorkstation.Utils import get_db_service, logger, pick_directory
+from DITWorkstation.Utils.common import local_path
 
 # ===== 常量 =====
 _STATUS_SUCCESS_COLOR = "#34c759"
@@ -227,11 +228,18 @@ class _CreateWorkspacePage(QWizardPage):
         name = self.name_edit.text().strip()
         if not name:
             return False
+        path = self.path_edit.text().strip()
+        if path:
+            try:
+                local_path(path)
+            except ValueError as exc:
+                self._set_status(f"✗ 目录路径不可用：{exc}", _STATUS_ERROR_COLOR)
+                return False
         try:
             db = get_db_service()
             ws = db.create_workspace(
                 name=name,
-                path=self.path_edit.text().strip(),
+                path=path,
                 description=self.desc_edit.text().strip(),
             )
             self._wizard._created_workspace_id = ws.workspace_id

@@ -14,12 +14,13 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from DITWorkstation.App import config
+from DITWorkstation.App import config, ensure_macos_packaged_path
 from DITWorkstation.App.navigation import get_nav_index
 from DITWorkstation.App.version import APP_VERSION
-from DITWorkstation.Utils import apply_saved_config
+from DITWorkstation.Utils import apply_saved_config, get_last_settings_warnings
 
 _settings_recovery_path = apply_saved_config()
+_settings_warnings = get_last_settings_warnings()
 
 # 视图模块（保持模块级导入：UI 测试通过 monkeypatch app_main.MainWindow 等名称）
 from DITWorkstation.Views.first_run_wizard import maybe_show_wizard
@@ -131,6 +132,8 @@ def _create_app_icon() -> QIcon:
 
 def main():
     """应用主入口"""
+    # 打包态 macOS：补齐 Homebrew PATH，确保 ffmpeg 等外部工具可被发现。
+    ensure_macos_packaged_path()
     # 确保必要目录存在
     config.ensure_dirs()
 
@@ -148,12 +151,22 @@ def main():
     app.setApplicationVersion(APP_VERSION)
     app.setWindowIcon(_create_app_icon())
 
-    if recovered_settings_path:
+    if recovered_settings_path or _settings_warnings:
+        notes = []
+        if recovered_settings_path:
+            notes.append(
+                "设置文件无法读取，应用已使用默认设置启动。\n"
+                f"原文件已保留在：\n{recovered_settings_path}"
+            )
+        if _settings_warnings:
+            notes.append(
+                "以下设置项不适用于当前系统，已忽略：\n"
+                + "\n".join(f"· {item}" for item in _settings_warnings[:10])
+            )
         QMessageBox.warning(
             None,
-            "设置已恢复",
-            "设置文件无法读取，应用已使用默认设置启动。\n"
-            f"原文件已保留在：\n{recovered_settings_path}",
+            "设置已恢复" if recovered_settings_path else "部分设置已忽略",
+            "\n\n".join(notes),
         )
 
     # 设置默认字体（跨平台，含中文与 emoji 回退）

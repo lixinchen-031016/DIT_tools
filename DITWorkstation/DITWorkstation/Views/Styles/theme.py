@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import sys
 import tempfile
@@ -580,13 +581,20 @@ def _ensure_dropdown_arrow_svg() -> str:
 
 
 def _ensure_svg_file(file_name: str, svg_content: str) -> str:
-    """将 SVG 内容写入临时文件（幂等）并返回其路径，失败时返回空串。"""
+    """将 SVG 内容写入按内容哈希命名的临时文件（幂等）并返回路径，失败返回空串。
+
+    固定文件名在共享临时目录中会被旧版本/其他用户进程残留内容污染；
+    改用内容哈希后缀后不同内容互不冲突，同内容复用同一文件。
+    """
     tmp_dir = tempfile.gettempdir()
-    svg_path = os.path.join(tmp_dir, file_name)
+    digest = hashlib.sha256(svg_content.encode("utf-8")).hexdigest()[:16]
+    base, ext = os.path.splitext(file_name)
+    svg_name = f"{base}_{digest}{ext}"
+    svg_path = os.path.join(tmp_dir, svg_name)
     tmp_path = ""
     if not os.path.exists(svg_path):
         try:
-            tmp_path = svg_path + ".tmp." + str(os.getpid())
+            tmp_path = f"{svg_path}.tmp.{os.getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(svg_content)
             os.replace(tmp_path, svg_path)

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from DITWorkstation.Models import Workspace
 from DITWorkstation.Utils import pick_directory
+from DITWorkstation.Utils.common import local_path
 
 
 class WorkspaceDialog(QDialog):
@@ -91,6 +92,16 @@ class WorkspaceDialog(QDialog):
 
         path = self.path_edit.text().strip()
         description = self.desc_edit.text().strip()
+        if path:
+            try:
+                local_path(path)
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self,
+                    "路径不可用",
+                    f"该目录路径不适用于当前系统，请重新选择：\n{path}\n（{exc}）",
+                )
+                return
 
         try:
             if self._workspace is not None:

@@ -156,7 +156,9 @@ class WorkerThread(_WorkerStateMixin, QThread):
                 self._set_state(TaskState.CANCELLED)
             else:
                 self._set_state(TaskState.FAILED)
-            self.error.emit(str(e))
+            from DITWorkstation.Utils.common import format_exception_message
+
+            self.error.emit(format_exception_message(e))
 
     def _on_progress(self, target: str, progress: float, message: str):
         self.progress.emit(target, progress, message)
@@ -213,4 +215,6 @@ class SimpleWorkerThread(_WorkerStateMixin, QThread):
                 if self.is_cancelled() or isinstance(e, InterruptedError)
                 else TaskState.FAILED
             )
-            self.error.emit(str(e))
+            from DITWorkstation.Utils.common import format_exception_message
+
+            self.error.emit(format_exception_message(e))

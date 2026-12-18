@@ -6,6 +6,32 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Homebrew 常见可执行文件目录（macOS 打包应用从 Finder 启动时 PATH 不含它们）
+_MACOS_HOMEBREW_BIN_DIRS = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+)
+
+
+def ensure_macos_packaged_path() -> list[str]:
+    """打包态 macOS：把 Homebrew 可执行目录补入 PATH（幂等）。
+
+    Finder / Dock 启动的 .app 不继承登录 shell 的 PATH，ffmpeg 等由
+    Homebrew 安装的外部工具会找不到。仅冻结态且 Darwin 生效，返回本次
+    新加入的目录列表，便于日志/测试断言。
+    """
+    if platform.system() != "Darwin" or not getattr(sys, "frozen", False):
+        return []
+    current = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    existing = set(current)
+    added = [path for path in _MACOS_HOMEBREW_BIN_DIRS if path not in existing]
+    if not added:
+        return []
+    os.environ["PATH"] = os.pathsep.join([*added, *current])
+    return added
+
 
 def _resolve_data_dir() -> Path:
     """
@@ -32,21 +58,63 @@ def _resolve_data_dir() -> Path:
     return Path(__file__).resolve().parent.parent.parent.parent / "data"
 
 
+#: FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+_FOLDERID_DOCUMENTS = "FDD39AD0-238F-46AF-ADB4-6C85480369C7"
+
+
 def _windows_documents_dir() -> Path | None:
-    """读取 Windows「文档」已知文件夹（兼容 OneDrive 重定向与本地化目录）。"""
+    """读取 Windows「文档」已知文件夹（兼容 OneDrive 重定向与本地化目录）。
+
+    使用 SHGetKnownFolderPath（替代已弃用的 SHGetFolderPathW），
+    返回的字符串由 COM 分配，读取后通过 CoTaskMemFree 释放。
+    """
     try:
         import ctypes
+        import uuid
 
-        buffer = ctypes.create_unicode_buffer(260)
-        # CSIDL_PERSONAL = 5
-        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buffer) == 0:
-            value = buffer.value.strip()
-            if value:
-                return Path(value)
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        guid_bytes = uuid.UUID(_FOLDERID_DOCUMENTS).bytes_le
+        guid = (ctypes.c_byte * 16).from_buffer_copy(guid_bytes)
+        path_ptr = ctypes.c_wchar_p()
+        known_folder = shell32.SHGetKnownFolderPath
+        try:
+            known_folder.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_wchar_p),
+            ]
+            known_folder.restype = ctypes.c_long
+        except (AttributeError, TypeError):
+            pass
+        hr = known_folder(ctypes.byref(guid), 0, None, ctypes.byref(path_ptr))
+        if hr != 0:
+            return None
+        try:
+            value = (path_ptr.value or "").strip()
+        finally:
+            ole32.CoTaskMemFree(path_ptr)
+        if value:
+            return Path(value)
     except Exception:
         # 非 Windows 或已知文件夹 API 不可用时回退到默认文档目录
         return None
     return None
+
+
+def documents_dir() -> Path:
+    """返回当前用户的「文档」目录（Windows 走已知文件夹，Linux 支持 XDG）。"""
+    system = platform.system()
+    if system == "Windows":
+        documents = _windows_documents_dir()
+        if documents is not None:
+            return documents
+    elif system == "Linux":
+        xdg = (os.environ.get("XDG_DOCUMENTS_DIR") or "").strip()
+        if xdg:
+            return Path(xdg).expanduser()
+    return Path.home() / "Documents"
 
 
 def _resolve_report_dir() -> Path:
@@ -55,11 +123,7 @@ def _resolve_report_dir() -> Path:
     Windows 优先使用系统「文档」已知文件夹，避免 OneDrive 重定向或
     本地化目录名导致报告落到非用户预期的位置。
     """
-    if platform.system() == "Windows":
-        documents = _windows_documents_dir()
-        if documents is not None:
-            return documents / "DIT_Reports"
-    return Path.home() / "Documents" / "DIT_Reports"
+    return documents_dir() / "DIT_Reports"
 
 
 def _resolve_log_dir() -> Path:
@@ -121,7 +185,12 @@ class AppConfig:
                     pass
                 self._writable_dir_cache[target] = cand
                 return cand
-            except (PermissionError, OSError):
+            except (PermissionError, OSError) as exc:
+                if isinstance(exc, PermissionError) and platform.system() == "Darwin":
+                    sys.stderr.write(
+                        "macOS 拒绝写入目录，可能缺少 TCC 文件与文件夹权限："
+                        f"{cand}（{exc}）\n"
+                    )
                 continue
         # 所有标准路径都不可写，回退到系统临时目录
         fallback = Path(tempfile.gettempdir()) / "DITWorkstation"

@@ -15,7 +15,11 @@ from pathlib import Path
 
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Utils import get_checksum_service, logger
-from DITWorkstation.Utils.common import contained_path, local_path
+from DITWorkstation.Utils.common import (
+    contained_path,
+    ensure_user_writable,
+    local_path,
+)
 
 
 class BackupRestoreService:
@@ -204,8 +208,9 @@ class BackupRestoreService:
                         str(dest), asset.checksum_value, algo
                     ):
                         return False, "verify_failed"
-                # 不继承存储卡只读属性。
+                # 不继承存储卡只读属性（两平台补用户写权限）。
                 info = src.stat()
+                ensure_user_writable(dest)
                 os.utime(dest, ns=(info.st_atime_ns, info.st_mtime_ns))
                 complete = True
             finally:

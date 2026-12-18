@@ -71,7 +71,9 @@ def _iter_scan_paths(
         try:
             entries = list(os.scandir(directory))
         except OSError:
-            if strict:
+            # 根目录本身不可读（如 macOS TCC 拒绝访问桌面/外置卷）必须上抛，
+            # 让 UI 显示权限提示；子目录不可读则按原策略跳过。
+            if strict or directory == base:
                 raise
             continue
         for entry in reversed(entries):

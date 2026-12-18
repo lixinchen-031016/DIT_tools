@@ -4,8 +4,9 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -471,7 +472,8 @@ class MainWindow(QMainWindow):
         # 设置菜单
         settings_menu = menubar.addMenu("设置(&S)")
         settings_action = settings_menu.addAction("设置…")
-        settings_action.setShortcut("Ctrl+,")
+        settings_action.setShortcut(QKeySequence.StandardKey.Preferences)
+        settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
         settings_action.setToolTip("缩略图缓存清理、最近路径管理与数据目录信息")
         settings_action.triggered.connect(self._show_settings)
 
@@ -529,7 +531,17 @@ class MainWindow(QMainWindow):
         help_menu.addSeparator()
 
         about_action = help_menu.addAction("关于 DIT 工作站")
+        about_action.setMenuRole(QAction.MenuRole.AboutRole)
         about_action.triggered.connect(self._show_about)
+
+        # 退出入口：macOS 自动归入应用菜单（Cmd+Q），Windows/Linux 位于设置菜单
+        settings_menu.addSeparator()
+        quit_action = settings_menu.addAction("退出 DIT 工作站")
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.setMenuRole(QAction.MenuRole.QuitRole)
+        quit_action.setToolTip("退出 DIT 工作站（macOS: Cmd+Q）")
+        quit_action.triggered.connect(QApplication.quit)
+        self.quit_action = quit_action
 
     def _run_dashboard_action(self, method_name: str):
         """按需创建首页，再调用首页原有项目管理操作。"""

@@ -30,7 +30,6 @@ import os
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QFileDialog,
     QHBoxLayout,
     QLineEdit,
     QStyle,
@@ -38,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from DITWorkstation.Utils import pick_directory
 from DITWorkstation.Views.Styles.theme import CONTROL, TOOL_BUTTON_QSS
 
 
@@ -132,7 +132,9 @@ class PathField(QWidget):
         try:
             current = self._edit.text()
             start_dir = current if current and os.path.isdir(current) else ""
-            selected = QFileDialog.getExistingDirectory(self, "选择目录", start_dir)
+            selected = pick_directory(
+                self, "选择目录", start_dir, category="path_field"
+            )
         except Exception:
             return
         if selected:

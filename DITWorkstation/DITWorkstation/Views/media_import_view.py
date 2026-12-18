@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
     QDialog,
-    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -46,6 +45,7 @@ from DITWorkstation.Utils import (
     pick_directory,
     resolve_project_directory,
 )
+from DITWorkstation.Utils.common import local_path
 from DITWorkstation.ViewModels import TaskViewModel
 from DITWorkstation.Views.Styles.theme import (
     COLOR,
@@ -567,10 +567,19 @@ class MediaImportView(RefreshOnShowView):
 
     def _choose_workspace_path(self, ws, title: str) -> bool:
         """选择、校验并持久化工作区目录；成功后更新传入的工作区对象。"""
-        path = QFileDialog.getExistingDirectory(
-            self, title, ws.path or str(Path.home())
+        path = pick_directory(
+            self, title, ws.path or str(Path.home()), category="workspace"
         )
         if not path:
+            return False
+        try:
+            local_path(path)
+        except ValueError as exc:
+            QMessageBox.warning(
+                self,
+                "路径不可用",
+                f"所选目录路径不适用于当前系统：\n{path}\n（{exc}）",
+            )
             return False
         if not is_writable_directory(path, create=True):
             QMessageBox.warning(self, "无法写入", f"所选目录不可写：\n{path}")
@@ -1115,6 +1124,20 @@ class MediaImportView(RefreshOnShowView):
             for d in fail_details[:5]:
                 self._log(f"  失败: {d['path']} - {d.get('error', '未知错误')}")
 
+        name_mappings = result.get("name_mappings") or []
+        if name_mappings:
+            for mapping in name_mappings[:20]:
+                self._log(
+                    "⚠ 文件名跨平台映射: "
+                    f"{mapping.get('from')} -> {mapping.get('to')}"
+                    f"（{'/'.join(mapping.get('reasons', []))}）"
+                )
+            self.status_banner.set_status(
+                "warning",
+                f"导入完成：{len(name_mappings)} 个文件名已按跨平台规则映射/去重"
+                "（详情见日志）",
+            )
+
         # 广播数据变更，通知日志/素材库/拍摄日志视图刷新
         if imported > 0:
             get_data_bus().emit_data_changed("assets_changed")
@@ -1123,8 +1146,12 @@ class MediaImportView(RefreshOnShowView):
         msg_box.setIcon(QMessageBox.Information)
         msg_box.setWindowTitle("导入已取消" if cancelled else "导入完成")
         summary = "导入已取消，已完成文件的结果如下：" if cancelled else "导入完成！"
+        mapping_note = (
+            f"\n文件名映射/去重: {len(name_mappings)} 个" if name_mappings else ""
+        )
         msg_box.setText(
             f"{summary}\n\n成功: {imported} 个\n跳过: {skipped} 个\n失败: {failed} 个"
+            f"{mapping_note}"
         )
         # 「去数据备份」入口仅在备份模块可用时提供（极简模式无备份页）
         goto_backup_btn = (

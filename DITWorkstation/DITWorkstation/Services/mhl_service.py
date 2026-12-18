@@ -16,6 +16,7 @@
 
 import getpass
 import socket
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,7 +24,10 @@ from pathlib import Path
 
 from DITWorkstation.Models import ChecksumAlgorithm
 from DITWorkstation.Utils import logger
-from DITWorkstation.Utils.common import portable_relative_path
+from DITWorkstation.Utils.common import (
+    normalize_name_key,
+    portable_relative_path,
+)
 
 TOOL_NAME = "DIT工作站"
 TOOL_VERSION = "1.0"
@@ -118,7 +122,10 @@ def generate_asc_mhl(
     for info in files:
         rel = info.get("relative") or Path(info["path"]).name
         entry = ET.SubElement(root, "hash")
-        ET.SubElement(entry, "path").text = portable_relative_path(str(rel)).as_posix()
+        normalized_rel = unicodedata.normalize("NFC", str(rel))
+        ET.SubElement(entry, "path").text = portable_relative_path(
+            normalized_rel
+        ).as_posix()
         ET.SubElement(entry, "size").text = str(info.get("size", ""))
         mtime = info.get("last_modification_date")
         if mtime:
@@ -134,12 +141,22 @@ def generate_asc_mhl(
 
 def next_mhl_generation(target_dir: Path, source_name: str) -> int:
     """返回目标目录 .ascmhl 内指定源名称的下一个清单代数（从 1 开始）。"""
+    source_name = unicodedata.normalize("NFC", source_name)
     mhl_dir = Path(target_dir) / MHL_DIR_NAME
     if not mhl_dir.is_dir():
         return 1
     max_gen = 0
-    for xml in mhl_dir.glob(f"{source_name}-*-ascmhl.xml"):
-        stem = xml.name[len(source_name) + 1 : -len("-ascmhl.xml")]
+    prefix = f"{source_name}-"
+    suffix = "-ascmhl.xml"
+    for xml in mhl_dir.iterdir():
+        if not xml.is_file():
+            continue
+        normalized_name = unicodedata.normalize("NFC", xml.name)
+        if not (
+            normalized_name.startswith(prefix) and normalized_name.endswith(suffix)
+        ):
+            continue
+        stem = normalized_name[len(prefix) : -len(suffix)]
         if stem.isdigit():
             max_gen = max(max_gen, int(stem))
     return max_gen + 1
@@ -151,6 +168,7 @@ def write_mhl_to_folder(mhl_xml: str, target_dir: Path, source_name: str) -> Pat
     Returns:
         写入的清单文件路径。
     """
+    source_name = unicodedata.normalize("NFC", source_name)
     mhl_dir = Path(target_dir) / MHL_DIR_NAME
     mhl_dir.mkdir(parents=True, exist_ok=True)
     generation = next_mhl_generation(mhl_dir.parent, source_name)
@@ -195,7 +213,7 @@ def parse_mhl(mhl_path: str | Path) -> tuple[str, list[MHLFileEntry]]:
         fmt_text = (fmt_node.text if fmt_node is not None else "") or default_format
         entries.append(
             MHLFileEntry(
-                path=path_node.text.strip(),
+                path=unicodedata.normalize("NFC", path_node.text.strip()),
                 size=int(size_text) if size_text and size_text.isdigit() else None,
                 last_modification_date=date_node.text
                 if date_node is not None
@@ -205,6 +223,44 @@ def parse_mhl(mhl_path: str | Path) -> tuple[str, list[MHLFileEntry]]:
             )
         )
     return "", entries
+
+
+def _find_mhl_file(root: Path, relative_path: Path) -> Path | None:
+    """在 root 下定位清单条目：兼容 NFC/NFD 与大小写差异（macOS 常见）。
+
+    优先按原样/Unicode 归一化变体直接命中；失败时逐段按
+    normalize_name_key 匹配目录项（不跟随越界路径）。
+    """
+    candidates = []
+    for form in ("NFC", "NFD"):
+        candidate = Path(*[unicodedata.normalize(form, part) for part in relative_path.parts])
+        if candidate not in candidates:
+            candidates.append(candidate)
+    for candidate in candidates:
+        direct = (root / candidate).resolve()
+        if direct.is_relative_to(root) and direct.is_file():
+            return direct
+    current = root
+    for part in relative_path.parts:
+        try:
+            if (current / part).exists():
+                next_path = (current / part).resolve()
+            else:
+                target_key = normalize_name_key(part)
+                matches = [
+                    child
+                    for child in current.iterdir()
+                    if normalize_name_key(child.name) == target_key
+                ]
+                if len(matches) != 1:
+                    return None
+                next_path = matches[0].resolve()
+        except OSError:
+            return None
+        if not next_path.is_relative_to(root):
+            return None
+        current = next_path
+    return current if current.is_file() else None
 
 
 def verify_against_mhl(
@@ -250,7 +306,9 @@ def verify_against_mhl(
             )
             continue
         try:
-            relative_path = portable_relative_path(entry.path)
+            relative_path = portable_relative_path(
+                unicodedata.normalize("NFC", entry.path)
+            )
         except ValueError:
             result.skipped += 1
             result.details.append(
@@ -262,8 +320,12 @@ def verify_against_mhl(
             )
             continue
         root_resolved = root.resolve()
-        file_path = (root_resolved / relative_path).resolve()
-        if not file_path.is_relative_to(root_resolved):
+        found = _find_mhl_file(root_resolved, relative_path)
+        if found is None:
+            result.missing += 1
+            result.details.append({"path": entry.path, "status": "missing"})
+            continue
+        if not found.is_relative_to(root_resolved):
             result.skipped += 1
             result.details.append(
                 {
@@ -273,10 +335,11 @@ def verify_against_mhl(
                 }
             )
             continue
-        if not file_path.is_file():
+        if not found.is_file():
             result.missing += 1
             result.details.append({"path": entry.path, "status": "missing"})
             continue
+        file_path = found
 
         actual = checksum_service.compute_file_checksum_fresh(
             str(file_path), algorithm, cancel_check=cancel_check

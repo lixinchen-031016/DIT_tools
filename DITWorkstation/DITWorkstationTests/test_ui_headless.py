@@ -7,7 +7,7 @@ from DITWorkstation.Services.database_service import DatabaseService
 from DITWorkstation.Views.Widgets.workspace_project_selector import (
     WorkspaceProjectSelector,
 )
-from PySide6.QtGui import QAction, QFont, QShortcut
+from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QGridLayout, QPushButton, QWidget
 
 # ===== 工作区选择器：新建按钮置于下拉框下方 =====
@@ -1134,7 +1134,6 @@ def test_import_view_copy_check_enabled_when_ws_path_empty(tmp_dir, monkeypatch)
 
 def test_import_view_picker_sets_workspace_path(tmp_dir, monkeypatch):
     """导入界面：点击「选择目录…」写回工作区路径并持久化（mock 文件对话框）"""
-    import PySide6.QtWidgets as QW
     from DITWorkstation.App import config
     from DITWorkstation.App.session_context import reset_session_state
     from DITWorkstation.Utils import common, reset_singletons
@@ -1151,10 +1150,10 @@ def test_import_view_picker_sets_workspace_path(tmp_dir, monkeypatch):
         view._get_current_workspace = lambda: empty_ws
         view.show()
         picked = str(tmp_dir / "picked_ws")
+        from DITWorkstation.Views import media_import_view
+
         monkeypatch.setattr(
-            QW.QFileDialog,
-            "getExistingDirectory",
-            staticmethod(lambda *a, **k: picked),
+            media_import_view, "pick_directory", lambda *a, **k: picked
         )
         view._on_pick_workspace_path()
         # 路径写回并持久化
@@ -1510,3 +1509,22 @@ def test_personal_mode_keeps_workspace_project_structure(tmp_dir, monkeypatch):
         item.project_id == project.project_id
         for item in db.get_projects(workspace_id=workspace.workspace_id)
     )
+
+
+def test_main_window_menu_roles_and_quit_action(tmp_dir, monkeypatch):
+    """macOS 原生菜单角色：设置/关于/退出由 Qt MenuRole 归位。"""
+    window = _build_main_window(tmp_dir, monkeypatch, "team")
+    try:
+        settings_action = next(
+            a for a in window.findChildren(QAction) if a.text() == "设置…"
+        )
+        about_action = next(
+            a for a in window.findChildren(QAction) if a.text() == "关于 DIT 工作站"
+        )
+        assert settings_action.menuRole() == QAction.MenuRole.PreferencesRole
+        assert about_action.menuRole() == QAction.MenuRole.AboutRole
+        assert hasattr(window, "quit_action")
+        assert window.quit_action.menuRole() == QAction.MenuRole.QuitRole
+        assert window.quit_action.shortcut() == QKeySequence.StandardKey.Quit
+    finally:
+        _teardown_main_window(window)
