@@ -57,7 +57,9 @@ class DeviceQuotaManager:
             semaphores = [
                 self._semaphores.setdefault(
                     key,
-                    threading.BoundedSemaphore(self._limits.get(key, self.default_limit)),
+                    threading.BoundedSemaphore(
+                        self._limits.get(key, self.default_limit)
+                    ),
                 )
                 for key in keys
             ]

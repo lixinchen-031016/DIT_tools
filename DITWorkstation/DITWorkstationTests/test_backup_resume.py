@@ -130,7 +130,9 @@ def test_manifest_commit_rechecks_published_file_identity(tmp_path):
     svc = BackupService(db_service=db, checksum_service=ChecksumService())
     job = svc.create_backup_job(str(src), [str(dst)])
     result = svc.execute_backup(job)
-    assert db.get_backup_manifest(result.job_id)["strict_ready"]
+    manifest = db.get_backup_manifest(result.job_id)
+    assert manifest is not None
+    assert manifest["strict_ready"]
 
     delivered = dst / "f0.dat"
     delivered.write_bytes(b"X" * delivered.stat().st_size)
@@ -157,16 +159,25 @@ def test_incremental_copy_ledger_persists_each_target_state(tmp_path):
 
     loaded = svc.load_job(result.job_id)
     assert loaded is not None
-    assert all(target.copy_states == {"f0.dat": "committed", "f1.dat": "committed"} for target in loaded.targets)
+    assert all(
+        target.copy_states == {"f0.dat": "committed", "f1.dat": "committed"}
+        for target in loaded.targets
+    )
     with db._connection() as connection:
-        assert connection.execute(
-            "SELECT count(*) FROM backup_job_files WHERE job_id = ?",
-            (result.job_id,),
-        ).fetchone()[0] == 2
-        assert connection.execute(
-            "SELECT count(*) FROM backup_job_copies WHERE job_id = ? AND state = 'committed'",
-            (result.job_id,),
-        ).fetchone()[0] == 4
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM backup_job_files WHERE job_id = ?",
+                (result.job_id,),
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM backup_job_copies WHERE job_id = ? AND state = 'committed'",
+                (result.job_id,),
+            ).fetchone()[0]
+            == 4
+        )
     db.close_all()
 
 

@@ -169,7 +169,11 @@ class BackupService:
     ) -> BackupJob:
         """创建备份作业"""
         job_id = str(uuid.uuid4())
-        files = file_snapshot if file_snapshot is not None else self.scan_source(source_path)
+        files = (
+            file_snapshot
+            if file_snapshot is not None
+            else self.scan_source(source_path)
+        )
         total_bytes = sum(f["size"] for f in files)
 
         targets = []
@@ -500,11 +504,19 @@ class BackupService:
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             batch = list(islice(assets, batch_size))
             while batch:
-                futures = {executor.submit(verify_asset, asset): asset for asset in batch}
+                futures = {
+                    executor.submit(verify_asset, asset): asset for asset in batch
+                }
                 for future in as_completed(futures):
                     asset = futures[future]
                     item_stats = future.result()
-                    for key in ("checked", "matched", "missing", "mismatch", "unhashable"):
+                    for key in (
+                        "checked",
+                        "matched",
+                        "missing",
+                        "mismatch",
+                        "unhashable",
+                    ):
                         stats[key] += item_stats[key]
                     stats["errors"].extend(item_stats["errors"])
                     processed += 1
@@ -818,18 +830,24 @@ class BackupService:
                     continue
                 try:
                     stat = Path(item["path"]).stat()
-                    if stat.st_size != item.get("size") or (
-                        item.get("mtime_ns") is not None
-                        and stat.st_mtime_ns != item["mtime_ns"]
-                    ) or (
-                        item.get("source_dev") is not None
-                        and stat.st_dev != item["source_dev"]
-                    ) or (
-                        item.get("source_ino") is not None
-                        and stat.st_ino != item["source_ino"]
-                    ) or (
-                        item.get("source_ctime_ns") is not None
-                        and stat.st_ctime_ns != item["source_ctime_ns"]
+                    if (
+                        stat.st_size != item.get("size")
+                        or (
+                            item.get("mtime_ns") is not None
+                            and stat.st_mtime_ns != item["mtime_ns"]
+                        )
+                        or (
+                            item.get("source_dev") is not None
+                            and stat.st_dev != item["source_dev"]
+                        )
+                        or (
+                            item.get("source_ino") is not None
+                            and stat.st_ino != item["source_ino"]
+                        )
+                        or (
+                            item.get("source_ctime_ns") is not None
+                            and stat.st_ctime_ns != item["source_ctime_ns"]
+                        )
                     ):
                         missing.append(relative)
                         continue
@@ -1196,9 +1214,9 @@ class BackupService:
                 if reason is None and verify:
                     if self._is_cancelled():
                         reason = "备份已取消"
-                    elif not existing_verified.get(target_path, False) and not stage_verified.get(
+                    elif not existing_verified.get(
                         target_path, False
-                    ):
+                    ) and not stage_verified.get(target_path, False):
                         reason = f"校验和验证失败: {source_file.name}"
                     elif persist_callback:
                         target.copy_states[relative] = "verified"
@@ -1363,9 +1381,7 @@ class BackupService:
                     strict_ready = self.db_service.commit_backup_manifest(job.job_id)
                     job.__dict__["strict_ready"] = strict_ready
                     if not strict_ready:
-                        logger.warning(
-                            f"备份作业未满足严格交付条件: {job.job_id}"
-                        )
+                        logger.warning(f"备份作业未满足严格交付条件: {job.job_id}")
                 # 操作审计：记录备份结果（失败不影响备份本身）
                 self.db_service.record_operation(
                     operation_event,
@@ -1567,7 +1583,9 @@ class BackupService:
                         finally:
                             os.close(directory_fd)
                     except OSError as exc:
-                        logger.warning(f"目标目录持久化能力不可用: {dest_file.parent}: {exc}")
+                        logger.warning(
+                            f"目标目录持久化能力不可用: {dest_file.parent}: {exc}"
+                        )
                 target.completed_files += 1
                 target.copied_bytes += file_info["size"]
                 if relative in target.pending_files:

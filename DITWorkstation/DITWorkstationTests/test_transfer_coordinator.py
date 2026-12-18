@@ -33,8 +33,9 @@ def test_waiting_for_device_quota_can_be_cancelled(tmp_path):
     timer = threading.Timer(0.05, cancelled.set)
     timer.start()
     try:
-        with pytest.raises(InterruptedError), manager.acquire(
-            [tmp_path], cancel_check=cancelled.is_set
+        with (
+            pytest.raises(InterruptedError),
+            manager.acquire([tmp_path], cancel_check=cancelled.is_set),
         ):
             pass
     finally:

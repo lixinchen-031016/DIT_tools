@@ -23,7 +23,10 @@ class BackupJobRepository(BaseRepository):
                 logger.warning(f"备份作业关联项目不存在，改为未关联: {project_id}")
                 project_id = None
         targets_json = json.dumps(
-            [self._target_payload(target, include_files=True) for target in job.targets],
+            [
+                self._target_payload(target, include_files=True)
+                for target in job.targets
+            ],
             ensure_ascii=False,
         )
         failed_files_json = json.dumps(
@@ -84,7 +87,9 @@ class BackupJobRepository(BaseRepository):
                     pending = set(target.pending_files)
                     failed_set = set(target.failed_files)
                     for item in snapshots:
-                        relative = item.get("relative") or item.get("name") or item["path"]
+                        relative = (
+                            item.get("relative") or item.get("name") or item["path"]
+                        )
                         recorded_state = target.copy_states.get(relative)
                         if relative in failed_set:
                             state = "failed"
@@ -168,7 +173,10 @@ class BackupJobRepository(BaseRepository):
     ) -> bool:
         """只写目标摘要与发生变化的副本状态，不重序列化全量源清单。"""
         targets_json = json.dumps(
-            [self._target_payload(target, include_files=False) for target in job.targets],
+            [
+                self._target_payload(target, include_files=False)
+                for target in job.targets
+            ],
             ensure_ascii=False,
         )
         try:
@@ -249,10 +257,14 @@ class BackupJobRepository(BaseRepository):
             return False
 
     @staticmethod
-    def _store_manifest(conn, job, snapshots: list[dict], copy_rows: list[tuple]) -> None:
+    def _store_manifest(
+        conn, job, snapshots: list[dict], copy_rows: list[tuple]
+    ) -> None:
         files = [
             {
-                "relative_path": item.get("relative") or item.get("name") or item["path"],
+                "relative_path": item.get("relative")
+                or item.get("name")
+                or item["path"],
                 "source_path": item["path"],
                 "size": int(item.get("size", 0)),
                 "mtime_ns": int(item.get("mtime_ns", 0)),
@@ -285,7 +297,10 @@ class BackupJobRepository(BaseRepository):
         strict_ready = (
             job.status.value == "completed"
             and bool(job.targets)
-            and all(target.status.value == "completed" and target.verified for target in job.targets)
+            and all(
+                target.status.value == "completed" and target.verified
+                for target in job.targets
+            )
             and all(item["checksum"] for item in files)
             and all(item["state"] == "committed" for item in copies)
             and all(
@@ -325,7 +340,9 @@ class BackupJobRepository(BaseRepository):
                 0,
                 manifest_hash,
                 manifest_json,
-                job.completed_at.isoformat() if strict_ready and job.completed_at else None,
+                job.completed_at.isoformat()
+                if strict_ready and job.completed_at
+                else None,
             ),
         )
 
@@ -362,8 +379,7 @@ class BackupJobRepository(BaseRepository):
                     digest == row["manifest_hash"]
                     and bool(targets)
                     and all(
-                        target.get("status") == "completed"
-                        and target.get("verified")
+                        target.get("status") == "completed" and target.get("verified")
                         for target in targets
                     )
                     and all(file.get("checksum") for file in document.get("files", []))
@@ -391,7 +407,9 @@ class BackupJobRepository(BaseRepository):
                         ):
                             candidate_is_valid = False
                             break
-                        identity = declared.get("destination_identity", {}) if declared else {}
+                        identity = (
+                            declared.get("destination_identity", {}) if declared else {}
+                        )
                         if (
                             declared is None
                             or declared.get("state") != "committed"

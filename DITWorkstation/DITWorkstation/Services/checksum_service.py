@@ -289,9 +289,7 @@ class ChecksumService:
         progress_callback: Callable[[float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> FileChecksum:
-        with DEVICE_QUOTAS.acquire(
-            [src_path, dest_path], cancel_check=cancel_check
-        ):
+        with DEVICE_QUOTAS.acquire([src_path, dest_path], cancel_check=cancel_check):
             return self._copy_file_with_checksum_unlocked(
                 src_path, dest_path, algorithm, progress_callback, cancel_check
             )
@@ -559,7 +557,9 @@ class ChecksumService:
         """
         total = len(file_pairs)
 
-        def verify_pair(index: int, source_path: str, target_path: str) -> tuple[int, dict]:
+        def verify_pair(
+            index: int, source_path: str, target_path: str
+        ) -> tuple[int, dict]:
             try:
                 # 批量验证同样是完整性判定，必须绕过缓存读取真实内容
                 source_checksum = self._uncached_checksum(source_path, algorithm)

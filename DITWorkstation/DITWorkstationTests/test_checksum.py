@@ -216,7 +216,9 @@ class TestChecksumService(unittest.TestCase):
             self.service.compute_file_checksum_fresh(self.test_file).hash_value,
         )
         for target in targets:
-            self.assertEqual(Path(target).read_bytes(), Path(self.test_file).read_bytes())
+            self.assertEqual(
+                Path(target).read_bytes(), Path(self.test_file).read_bytes()
+            )
 
     def test_fanout_rejects_source_mutation_during_transfer(self):
         source = Path(self.temp_dir) / "changing.bin"
@@ -248,7 +250,9 @@ class TestChecksumService(unittest.TestCase):
         results = self.service.verify_files_batch(pairs)
 
         self.assertEqual([item["source"] for item in results], [p[0] for p in pairs])
-        self.assertEqual([item["verified"] for item in results], [True, True, True, False, True])
+        self.assertEqual(
+            [item["verified"] for item in results], [True, True, True, False, True]
+        )
 
     def test_persistent_cache_survives_service_restart_and_invalidates(self):
         """持久化缓存可跨服务实例复用，文件变化后必须重新计算。"""
