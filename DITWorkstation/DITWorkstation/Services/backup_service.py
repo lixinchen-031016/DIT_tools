@@ -38,6 +38,7 @@ from DITWorkstation.Utils.common import (
     copy_file_metadata,
     local_path,
     normalize_name_key,
+    path_is_within,
     portable_relative_path,
     sanitize_filename,
     stored_relative_path,
@@ -196,7 +197,7 @@ class BackupService:
             root = local_path(tp).resolve()
             key = normalize_name_key(root.as_posix())
             if (
-                root.is_relative_to(source)
+                path_is_within(root, source)
                 or key in target_roots
                 or (source.is_file() and (root / source.name).resolve() == source)
             ):
@@ -284,13 +285,36 @@ class BackupService:
         try:
             if os.name == "nt":
                 import ctypes
+                from ctypes import wintypes
 
-                kernel32 = ctypes.windll.kernel32
-                volume_path = ctypes.create_unicode_buffer(260)
-                if not kernel32.GetVolumePathNameW(str(path), volume_path, 260):
+                windll = getattr(ctypes, "windll", None)
+                if windll is None:
+                    return ""
+                kernel32 = windll.kernel32
+                volume_path = ctypes.create_unicode_buffer(32768)
+                get_volume_path = kernel32.GetVolumePathNameW
+                get_volume_path.argtypes = [
+                    wintypes.LPCWSTR,
+                    wintypes.LPWSTR,
+                    wintypes.DWORD,
+                ]
+                get_volume_path.restype = wintypes.BOOL
+                if not get_volume_path(str(path), volume_path, len(volume_path)):
                     return ""
                 fs_name = ctypes.create_unicode_buffer(64)
-                if not kernel32.GetVolumeInformationW(
+                get_volume_info = kernel32.GetVolumeInformationW
+                get_volume_info.argtypes = [
+                    wintypes.LPCWSTR,
+                    wintypes.LPWSTR,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                    wintypes.LPWSTR,
+                    wintypes.DWORD,
+                ]
+                get_volume_info.restype = wintypes.BOOL
+                if not get_volume_info(
                     volume_path.value, None, 0, None, None, None, fs_name, 64
                 ):
                     return ""
@@ -342,7 +366,14 @@ class BackupService:
             except OSError:
                 return ""
             return best_type
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (
+            AttributeError,
+            ImportError,
+            OSError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+        ):
             return ""
 
     @classmethod
@@ -1065,7 +1096,7 @@ class BackupService:
         for target in targets:
             try:
                 root = local_path(target.path)
-                if root.resolve().is_relative_to(source_resolved):
+                if path_is_within(root.resolve(), source_resolved):
                     raise ValueError("目标不能位于源目录中")
                 root.mkdir(parents=True, exist_ok=True)
                 roots[target.path] = root
@@ -1484,7 +1515,7 @@ class BackupService:
             verify = config.verify_after_copy
         try:
             target_path = local_path(target.path)
-            if target_path.resolve().is_relative_to(source.resolve()):
+            if path_is_within(target_path.resolve(), source.resolve()):
                 raise ValueError("目标不能位于源目录中")
             target_path.mkdir(parents=True, exist_ok=True)
         except (ValueError, OSError) as e:

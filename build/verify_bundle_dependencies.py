@@ -152,6 +152,36 @@ def check_macos_app(app: Path, report: dict) -> list[str]:
     return errors
 
 
+def check_windows_app(exe: Path, report: dict) -> list[str]:
+    """Windows 打包产物冒烟：用最小 PATH 启动，确认内置 ffmpeg/ffprobe 可用。"""
+    errors: list[str] = []
+    if not exe.exists():
+        errors.append(f"产物不存在: {exe}")
+        return errors
+    env = dict(os.environ)
+    system_root = env.get("SystemRoot") or r"C:\Windows"
+    env["PATH"] = os.pathsep.join([os.path.join(system_root, "System32"), system_root])
+    try:
+        result = subprocess.run(
+            [str(exe), "--dependency-check"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"Windows 冒烟启动失败: {exc}")
+        return errors
+    report["dependency_check_exit"] = result.returncode
+    report["dependency_check_output"] = ((result.stdout or "") + (result.stderr or ""))[
+        -2000:
+    ]
+    if result.returncode != 0:
+        errors.append("Windows 打包产物 --dependency-check 冒烟检查失败")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools-only", action="store_true")
@@ -165,10 +195,13 @@ def main() -> int:
         "bundled": {},
     }
     errors = check_tools(report)
-    if args.app is not None and platform.system() == "Darwin":
-        errors.extend(check_macos_app(args.app, report))
-    elif args.app is not None and not args.app.exists():
-        errors.append(f"产物不存在: {args.app}")
+    if args.app is not None:
+        if platform.system() == "Darwin":
+            errors.extend(check_macos_app(args.app, report))
+        elif platform.system() == "Windows":
+            errors.extend(check_windows_app(args.app, report))
+        elif not args.app.exists():
+            errors.append(f"产物不存在: {args.app}")
     report["errors"] = errors
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 1 if errors else 0

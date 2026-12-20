@@ -188,13 +188,15 @@ def test_file_manager_uses_native_path_and_command(
     monkeypatch.setattr(subprocess, "Popen", lambda args: calls.append(args))
 
     assert common.open_in_file_manager(str(target))
-    assert calls[0][0] == program
     if platform_name == "win32":
-        assert calls[0][1] == f'/select,"{target}"'
+        # explorer 回退使用原始命令字符串，避免 list2cmdline 二次转义引号
+        assert calls[0] == f'explorer /select,"{target}"'
     elif platform_name == "darwin":
+        assert calls[0][0] == program
         # macOS 使用 open -R 在 Finder 中精确选中文件
         assert calls[0][1:3] == ["-R", str(target)]
     else:
+        assert calls[0][0] == program
         assert calls[0][1] == str(tmp_path)
 
 

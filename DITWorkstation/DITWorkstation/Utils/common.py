@@ -365,10 +365,14 @@ def is_network_or_synced_path(path) -> tuple[bool, str]:
     return False, ""
 
 
-def _darwin_filesystem_type(path: str) -> str:
-    """Read the mounted filesystem type through statfs without spawning mount."""
+def _darwin_statfs_names(path: str) -> tuple[str, str]:
+    """Return (fstype, mount source) via statfs(2) on macOS.
+
+    Python 的 ``os.statvfs`` 在 macOS 上不暴露 ``f_mntfromname``，因此
+    卷归组/文件系统识别必须直接调用 libSystem.statfs。
+    """
     if sys.platform != "darwin":
-        return ""
+        return "", ""
     try:
         import ctypes
 
@@ -399,10 +403,37 @@ def _darwin_filesystem_type(path: str) -> str:
         statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
         statfs.restype = ctypes.c_int
         if statfs(os.fsencode(path), ctypes.byref(result)) == 0:
-            return result.f_fstypename.decode("ascii", errors="ignore").lower()
+            filesystem = result.f_fstypename.decode("ascii", errors="ignore").lower()
+            source = (
+                result.f_mntfromname.decode("utf-8", errors="ignore")
+                .rstrip("\x00")
+                .strip()
+            )
+            return filesystem, source
     except (AttributeError, OSError, ValueError):
         pass
-    return ""
+    return "", ""
+
+
+def get_mount_source(path: str | Path) -> str:
+    """返回路径所在卷的挂载源（macOS 如 /dev/disk3s5 或 //server/share）。"""
+    if sys.platform == "darwin":
+        _filesystem, source = _darwin_statfs_names(str(path))
+        return source
+    try:
+        statvfs = os.statvfs(path)
+    except OSError:
+        return ""
+    source = getattr(statvfs, "f_mntfromname", "")
+    if isinstance(source, bytes):
+        return source.decode("utf-8", errors="ignore")
+    return str(source or "")
+
+
+def _darwin_filesystem_type(path: str) -> str:
+    """Read the mounted filesystem type through statfs without spawning mount."""
+    filesystem, _source = _darwin_statfs_names(path)
+    return filesystem
 
 
 def is_cloud_placeholder(path: str | Path, item_stat=None) -> bool:
@@ -555,6 +586,27 @@ def path_key(file_path: str | Path) -> str:
     return normalized
 
 
+def path_is_within(child: str | Path, parent: str | Path) -> bool:
+    """判断 child 是否位于 parent 目录内（遵循当前卷大小写与跨盘规则）。
+
+    替代直接 ``Path.is_relative_to`` 在 macOS 不区分大小写 APFS 上
+    因大小写差异漏判嵌套、在 Windows 跨盘符抛错等问题。
+    """
+    try:
+        child_key = path_key(child)
+        parent_key = path_key(parent)
+    except (OSError, ValueError):
+        return False
+    if child_key == parent_key:
+        return True
+    separator = os.sep
+    # path_key 在 Windows 为反斜杠，POSIX 为正斜杠
+    if "\\" in parent_key and separator != "\\":
+        separator = "\\"
+    prefix = parent_key if parent_key.endswith(separator) else parent_key + separator
+    return child_key.startswith(prefix)
+
+
 def copy_file_metadata(source_path: str | Path, dest_path: str | Path) -> bool:
     """复制文件属性（时间/权限/扩展属性），macOS 同时保留 ACL 与创建时间。
 
@@ -595,9 +647,96 @@ def copy_file_metadata(source_path: str | Path, dest_path: str | Path) -> bool:
                     os.setxattr(dest, attr, value, follow_symlinks=False)
             except OSError:
                 pass
+        if os.name == "nt":
+            _windows_copy_creation_time(source, dest)
         return True
     except OSError as exc:
         logger.debug(f"复制文件属性失败 {source} -> {dest}: {exc}")
+        return False
+
+
+def _windows_copy_creation_time(source: Path, dest: Path) -> bool:
+    """Windows 保留创建时间（shutil.copystat 只复制访问/修改时间）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        kernel32 = windll.kernel32
+        file_read_attributes = 0x80
+        file_write_attributes = 0x100
+        share_all = 0x1 | 0x2
+        open_existing = 3
+        backup_semantics = 0x02000000
+        invalid_handle = wintypes.HANDLE(-1).value
+
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        get_file_time = kernel32.GetFileTime
+        get_file_time.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        get_file_time.restype = wintypes.BOOL
+        set_file_time = kernel32.SetFileTime
+        set_file_time.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        set_file_time.restype = wintypes.BOOL
+
+        source_handle = create_file(
+            str(source),
+            file_read_attributes,
+            share_all,
+            None,
+            open_existing,
+            backup_semantics,
+            None,
+        )
+        if not source_handle or source_handle == invalid_handle:
+            return False
+        try:
+            creation = wintypes.FILETIME()
+            if not get_file_time(source_handle, ctypes.byref(creation), None, None):
+                return False
+        finally:
+            close_handle(source_handle)
+
+        dest_handle = create_file(
+            str(dest),
+            file_write_attributes,
+            share_all,
+            None,
+            open_existing,
+            backup_semantics,
+            None,
+        )
+        if not dest_handle or dest_handle == invalid_handle:
+            return False
+        try:
+            return bool(set_file_time(dest_handle, ctypes.byref(creation), None, None))
+        finally:
+            close_handle(dest_handle)
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
         return False
 
 
@@ -1548,13 +1687,15 @@ def open_in_file_manager(path: str) -> bool:
             else:
                 subprocess.Popen(["open", dir_path])
         elif sys.platform == "win32":
-            # 优先使用 Shell API 选中文件（支持特殊字符/长路径），失败回退 explorer
+            # 优先使用 Shell API 选中文件（支持特殊字符/长路径），失败回退 explorer。
+            # explorer 使用自有命令行解析，含空格路径必须传原始命令字符串，
+            # 不能用 list2cmdline 二次转义引号。
             opened = False
             if is_file and not large_dir:
                 opened = _windows_select_in_explorer(str(target))
             if not opened:
                 if is_file and not large_dir:
-                    subprocess.Popen(["explorer", f'/select,"{target}"'])
+                    subprocess.Popen(f'explorer /select,"{target}"')
                 else:
                     subprocess.Popen(["explorer", dir_path])
         else:

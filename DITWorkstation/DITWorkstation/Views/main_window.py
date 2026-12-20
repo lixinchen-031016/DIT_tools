@@ -1133,12 +1133,25 @@ class MainWindow(QMainWindow):
 
     def _on_volume_unmounted(self, path: str):
         self._recent_mount_events.pop(path, None)
+        # 卷卸载后清空设备归组缓存，避免复用盘符/设备号时沿用旧分组
+        try:
+            from DITWorkstation.Services.transfer_coordinator import DEVICE_QUOTAS
+
+            DEVICE_QUOTAS.clear_device_cache()
+        except Exception as exc:
+            logger.debug(f"清理设备归组缓存失败: {exc}")
 
     def _on_volume_mounted(self, path: str):
         """检测到新存储卡：跳转导入视图，并按需入多卡自动队列。"""
         # KIOSK 窗口打开期间由其处理卡片事件（避免双重触发）
         if self._kiosk_active:
             return
+        try:
+            from DITWorkstation.Services.transfer_coordinator import DEVICE_QUOTAS
+
+            DEVICE_QUOTAS.clear_device_cache()
+        except Exception as exc:
+            logger.debug(f"清理设备归组缓存失败: {exc}")
         # 同一挂载点短时间重复事件（文件系统事件 + 轮询兜底）防抖，避免重复扫描
         now = time.monotonic()
         last = self._recent_mount_events.get(path, 0.0)

@@ -363,40 +363,46 @@ class BackupJobRepository(BaseRepository):
                 total_bytes += len(data)
             manifest_hash = hasher.hexdigest()
             blob_open = getattr(conn, "blobopen", None)
+            blob_written = False
             if callable(blob_open) and total_bytes > 0:
                 # 增量 blob 写入：清单再大也只在 Python 侧保留单个 chunk，
-                # 不构造完整 JSON 字符串。
-                conn.execute(
-                    """INSERT OR REPLACE INTO backup_job_manifests
-                       (job_id, version, state, strict_ready, manifest_hash,
-                        manifest_json, committed_at)
-                       VALUES (?, 1, ?, 0, ?, zeroblob(?), ?)""",
-                    (
-                        job.job_id,
-                        state,
-                        manifest_hash,
-                        total_bytes,
-                        committed_at,
-                    ),
-                )
-                row = conn.execute(
-                    "SELECT rowid FROM backup_job_manifests WHERE job_id = ?",
-                    (job.job_id,),
-                ).fetchone()
-                if row is None:
-                    raise RuntimeError("写入 manifest 后无法读取 rowid")
-                spool.seek(0)
-                with conn.blobopen(
-                    "backup_job_manifests",
-                    "manifest_json",
-                    row["rowid"],
-                    readonly=False,
-                ) as blob:
-                    while True:
-                        chunk = spool.read(64 * 1024)
-                        if not chunk:
-                            break
-                        blob.write(chunk)
+                # 不构造完整 JSON 字符串。旧 SQLite/受限环境失败时回退整列写。
+                try:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO backup_job_manifests
+                           (job_id, version, state, strict_ready, manifest_hash,
+                            manifest_json, committed_at)
+                           VALUES (?, 1, ?, 0, ?, zeroblob(?), ?)""",
+                        (
+                            job.job_id,
+                            state,
+                            manifest_hash,
+                            total_bytes,
+                            committed_at,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT rowid FROM backup_job_manifests WHERE job_id = ?",
+                        (job.job_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError("写入 manifest 后无法读取 rowid")
+                    spool.seek(0)
+                    with conn.blobopen(
+                        "backup_job_manifests",
+                        "manifest_json",
+                        row["rowid"],
+                        readonly=False,
+                    ) as blob:
+                        while True:
+                            chunk = spool.read(64 * 1024)
+                            if not chunk:
+                                break
+                            blob.write(chunk)
+                    blob_written = True
+                except Exception as exc:
+                    logger.debug(f"manifest 增量 blob 写入失败，回退整列写入: {exc}")
+            if blob_written:
                 return
             spool.seek(0)
             manifest_json = spool.read().decode("utf-8")

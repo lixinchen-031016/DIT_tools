@@ -161,24 +161,38 @@ def _dependency_check() -> int:
             report["modules"][module_name] = f"ERROR: {exc}"
             if module_name not in ("pymediainfo", "av", "rawpy"):
                 ok = False
+    try:
+        from DITWorkstation.Services.thumbnail_service import ThumbnailService
+
+        resolve_tool = ThumbnailService.resolve_tool_path
+    except Exception:
+        resolve_tool = shutil.which
     for tool in ("ffmpeg", "ffprobe", "mediainfo"):
-        path = shutil.which(tool)
+        path = resolve_tool(tool)
         report["tools"][tool] = path or ""
         if path is None:
-            report["tools"][f"{tool}_error"] = "not found in PATH"
+            report["tools"][f"{tool}_error"] = "not found in PATH or bundle"
             if tool in ("ffmpeg", "ffprobe"):
                 ok = False
     try:
         from DITWorkstation.Services.thumbnail_service import ThumbnailService
 
         service = ThumbnailService.__new__(ThumbnailService)
-        service._ffmpeg_path = shutil.which("ffmpeg")
-        service._ffprobe_path = shutil.which("ffprobe")
+        service._ffmpeg_path = resolve_tool("ffmpeg")
+        service._ffprobe_path = resolve_tool("ffprobe")
         service._ffmpeg_available = service._ffmpeg_path is not None
         report["tools"]["diagnostics"] = service.diagnose_tools()
     except Exception as exc:
         report["tools"]["diagnostics_error"] = str(exc)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    # Windows windowed 打包产物 sys.stdout 可能为 None，不能直接 print
+    payload = json.dumps(report, ensure_ascii=False, indent=2)
+    stream = sys.stdout if sys.stdout is not None else sys.stderr
+    if stream is not None:
+        try:
+            stream.write(payload + "\n")
+            stream.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
     return 0 if ok else 1
 
 

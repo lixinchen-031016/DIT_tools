@@ -91,17 +91,27 @@ def list_volume_roots() -> list:
         roots = []
         try:
             import ctypes
+            from ctypes import wintypes
 
-            mask = ctypes.windll.kernel32.GetLogicalDrives()
-            get_type = ctypes.windll.kernel32.GetDriveTypeW
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return []
+            kernel32 = windll.kernel32
+            get_logical_drives = kernel32.GetLogicalDrives
+            get_logical_drives.restype = wintypes.DWORD
+            mask = int(get_logical_drives())
+            get_type = kernel32.GetDriveTypeW
+            get_type.argtypes = [wintypes.LPCWSTR]
+            get_type.restype = wintypes.UINT
             for index, letter in enumerate(string.ascii_uppercase):
                 if not mask & (1 << index):
                     continue
                 drive = f"{letter}:\\"
-                # 只自动检测可移动设备，避免固定硬盘被当成素材卡。
+                # 只自动检测可移动设备（DRIVE_REMOVABLE=2），
+                # 避免固定硬盘被当成素材卡。
                 if get_type(drive) == 2:
                     roots.append(drive)
-        except (AttributeError, OSError) as exc:
+        except (AttributeError, ImportError, OSError) as exc:
             logger.warning(f"枚举 Windows 驱动器失败: {exc}")
         return roots
     # Linux / 其他类 Unix

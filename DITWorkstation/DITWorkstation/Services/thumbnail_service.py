@@ -18,6 +18,7 @@ import platform
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -54,9 +55,9 @@ class ThumbnailService(QObject):
         self._inflight_lock = threading.Lock()
         self._generation = 0
         self._worker_generations: dict[tuple[str, int], int] = {}
-        # 视频抽帧依赖系统 ffmpeg（缺失时视频显示占位，不报错）
-        self._ffmpeg_path = shutil.which("ffmpeg")
-        self._ffprobe_path = shutil.which("ffprobe")
+        # 视频抽帧依赖 ffmpeg：优先 PATH，冻结态再查 _MEIPASS/可执行目录
+        self._ffmpeg_path = ThumbnailService.resolve_tool_path("ffmpeg")
+        self._ffprobe_path = ThumbnailService.resolve_tool_path("ffprobe")
         self._ffmpeg_available = self._ffmpeg_path is not None
         # 限制并发视频抽帧，避免多路 ffmpeg 抢占 CPU/IO
         self._video_semaphore = threading.BoundedSemaphore(
@@ -89,6 +90,32 @@ class ThumbnailService(QObject):
             self._worker_generations.clear()
         for worker in workers:
             worker.cancel()
+
+    @staticmethod
+    def resolve_tool_path(name: str) -> str | None:
+        """跨平台解析 ffmpeg/ffprobe：PATH 优先，冻结态查 _MEIPASS 与程序目录。"""
+        found = shutil.which(name)
+        if found:
+            return found
+        search_dirs: list[Path] = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            search_dirs.append(Path(meipass))
+            search_dirs.append(Path(meipass) / "bin")
+        if sys.executable:
+            exe_dir = Path(sys.executable).resolve().parent
+            search_dirs.append(exe_dir)
+            if platform.system() == "Darwin" and exe_dir.name == "MacOS":
+                search_dirs.append(exe_dir.parent / "Frameworks")
+        filenames = (f"{name}.exe", name) if os.name == "nt" else (name,)
+        for directory in search_dirs:
+            for filename in filenames:
+                candidate = directory / filename
+                if candidate.is_file() and (
+                    os.name == "nt" or os.access(candidate, os.X_OK)
+                ):
+                    return str(candidate)
+        return None
 
     @staticmethod
     def _probe_tool_version(tool_path: str | None) -> str:

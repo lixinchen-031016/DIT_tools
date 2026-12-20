@@ -112,8 +112,8 @@ if errorlevel 1 (
     echo 错误：打包失败
     exit /b 1
 )
-REM 打包冒烟检查：验证关键依赖与外部工具可用
-dist\DITWorkstation.exe --dependency-check
+REM 打包冒烟检查：最小 PATH 启动产物，验证内置 ffmpeg/ffprobe 与依赖可用
+python build\verify_bundle_dependencies.py --app dist\DITWorkstation.exe
 if errorlevel 1 (
     echo 错误：打包产物依赖冒烟检查失败
     exit /b 1

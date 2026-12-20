@@ -25,6 +25,7 @@ from DITWorkstation.Utils import (
     logger,
     normalize_path,
     now_local,
+    path_is_within,
 )
 from DITWorkstation.Utils.common import (
     apply_macos_storage_exclusions,
@@ -361,8 +362,9 @@ class MediaImportService:
         target_root = Path(workspace_dir).expanduser()
         if source_root:
             try:
-                if target_root.absolute().is_relative_to(
-                    Path(source_root).expanduser().absolute()
+                if path_is_within(
+                    target_root.absolute(),
+                    Path(source_root).expanduser().absolute(),
                 ):
                     result.update(
                         ok=False,

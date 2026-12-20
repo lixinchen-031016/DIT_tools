@@ -16,23 +16,42 @@ _MACOS_HOMEBREW_BIN_DIRS = (
 
 
 def ensure_macos_packaged_path() -> list[str]:
-    """打包态 macOS：把 Homebrew 可执行目录补入 PATH（幂等）。
+    """打包态补齐外部工具搜索路径（幂等）。
 
-    Finder / Dock 启动的 .app 不继承登录 shell 的 PATH，ffmpeg 等由
-    Homebrew 安装的外部工具会找不到。仅冻结态且 Darwin 生效，返回本次
-    新加入的目录列表，便于日志/测试断言。
+    - macOS：Finder / Dock 启动的 .app 不继承登录 shell 的 PATH，需要把
+      Homebrew 可执行目录与 PyInstaller ``_MEIPASS`` 补入 PATH。
+    - Windows：单文件打包的 ffmpeg/ffprobe 解压到 ``_MEIPASS``，需补入 PATH，
+      否则打包冒烟与实际抽帧会误报“未找到 ffmpeg”。
+    - 其他平台：冻结态补入 ``_MEIPASS``。
+    返回本次新加入的目录列表，便于日志/测试断言。
     """
-    if platform.system() != "Darwin" or not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False):
         return []
+    system = platform.system()
     current = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
     bundled_dir = getattr(sys, "_MEIPASS", "")
-    if bundled_dir:
-        current.insert(0, bundled_dir)
+    if system == "Darwin":
+        existing = set(current)
+        if bundled_dir and bundled_dir not in existing:
+            current.insert(0, bundled_dir)
+            existing.add(bundled_dir)
+        added = [path for path in _MACOS_HOMEBREW_BIN_DIRS if path not in existing]
+        if added:
+            os.environ["PATH"] = os.pathsep.join([*added, *current])
+        return added
+    candidates: list[str] = []
+    if system == "Windows":
+        exe_dir = str(Path(sys.executable).resolve().parent)
+        candidates.extend([bundled_dir, exe_dir])
+    elif bundled_dir:
+        candidates.append(bundled_dir)
     existing = set(current)
-    added = [path for path in _MACOS_HOMEBREW_BIN_DIRS if path not in existing]
-    if not added:
-        return []
-    os.environ["PATH"] = os.pathsep.join([*added, *current])
+    added = []
+    for directory in candidates:
+        if directory and directory not in existing and directory not in added:
+            added.append(directory)
+    if added:
+        os.environ["PATH"] = os.pathsep.join([*added, *current])
     return added
 
 
