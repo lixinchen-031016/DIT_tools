@@ -309,7 +309,7 @@ jobs:
               throw "安装 ffmpeg 后找不到 $name"
             }
             $binDirs += $found.DirectoryName
-            Write-Host "使用 $name: $($found.FullName)"
+            Write-Host "使用 ${name}: $($found.FullName)"
           }
           $binDirs = $binDirs | Select-Object -Unique
           $env:PATH = (($binDirs -join ";") + ";" + $env:PATH)
