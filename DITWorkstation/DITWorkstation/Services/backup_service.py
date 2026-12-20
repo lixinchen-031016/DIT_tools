@@ -1,5 +1,6 @@
 """安全拷贝与多重备份服务"""
 
+import inspect
 import os
 import shutil
 import subprocess
@@ -1170,26 +1171,35 @@ class BackupService:
                 )
 
             try:
-                checksum, write_errors = (
-                    self.checksum_service.copy_file_with_checksum_to_targets(
-                        str(source_file),
-                        list(stage_to_target),
-                        algorithm,
-                        progress_callback=report_transfer_progress,
-                        cancel_check=self._is_cancelled,
-                        queue_depth=max(
-                            1,
-                            min(
-                                4,
-                                (512 * 1024**2)
-                                // max(
-                                    1,
-                                    self.checksum_service.buffer_size
-                                    * len(stage_to_target),
-                                ),
+                copy_many = self.checksum_service.copy_file_with_checksum_to_targets
+                copy_many_kwargs: dict = {
+                    "progress_callback": report_transfer_progress,
+                    "cancel_check": self._is_cancelled,
+                    "queue_depth": max(
+                        1,
+                        min(
+                            4,
+                            (512 * 1024**2)
+                            // max(
+                                1,
+                                self.checksum_service.buffer_size
+                                * len(stage_to_target),
                             ),
                         ),
-                    )
+                    ),
+                }
+                try:
+                    if "persistence_mode" in inspect.signature(copy_many).parameters:
+                        copy_many_kwargs["persistence_mode"] = (
+                            config.import_persistence_mode
+                        )
+                except (TypeError, ValueError):
+                    pass
+                checksum, write_errors = copy_many(
+                    str(source_file),
+                    list(stage_to_target),
+                    algorithm,
+                    **copy_many_kwargs,
                 )
                 file_info["checksum"] = checksum.hash_value
                 for target_path, (staged, _destination, _exists) in staging.items():
@@ -1591,7 +1601,16 @@ class BackupService:
                     staging = Path(temp.name)
                 start_time = time.time()
                 # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
-                source_checksum = self.checksum_service.copy_file_with_checksum(
+                copy_single = self.checksum_service.copy_file_with_checksum
+                copy_single_kwargs: dict = {"cancel_check": self._is_cancelled}
+                try:
+                    if "persistence_mode" in inspect.signature(copy_single).parameters:
+                        copy_single_kwargs["persistence_mode"] = (
+                            config.import_persistence_mode
+                        )
+                except (TypeError, ValueError):
+                    pass
+                source_checksum = copy_single(
                     str(src_file),
                     str(staging),
                     algorithm,
@@ -1601,7 +1620,7 @@ class BackupService:
                         (i + p) / file_count,
                         f"拷贝: {src_file.name}",
                     ),
-                    cancel_check=self._is_cancelled,
+                    **copy_single_kwargs,
                 )
                 # 该值随任务快照持久化，供未来的增量判定及交付报告使用。
                 file_info["checksum"] = source_checksum.hash_value

@@ -59,9 +59,13 @@ class ChecksumService:
         self._defer_persist_lock = threading.Lock()
         self._flush_batch_size = max(1, int(config.checksum_cache_flush_batch))
         self._flush_stop = threading.Event()
+        self._flush_requested = threading.Event()
         self._flush_thread: threading.Thread | None = None
         self._standard_fsync_lock = threading.Lock()
         self._last_standard_fsync = 0.0
+        register = getattr(self._db_service, "register_checksum_cache_flusher", None)
+        if callable(register):
+            register(self.flush_pending_persistent_cache)
 
     # ===== 持久化缓存批量后台写入 =====
 
@@ -84,13 +88,18 @@ class ChecksumService:
         if self._flush_thread is not None and self._flush_thread.is_alive():
             return
         self._flush_stop.clear()
+        self._flush_requested.clear()
         self._flush_thread = threading.Thread(
             target=self._flush_loop, name="dit-checksum-cache-writer", daemon=True
         )
         self._flush_thread.start()
 
     def _flush_loop(self) -> None:
-        while not self._flush_stop.wait(0.5):
+        while not self._flush_stop.is_set():
+            self._flush_requested.wait(0.25)
+            self._flush_requested.clear()
+            if self._flush_stop.is_set():
+                break
             if self._pending_persistent:
                 self.flush_pending_persistent_cache()
 
@@ -129,6 +138,7 @@ class ChecksumService:
     def close(self) -> None:
         """停止后台写线程并刷盘（测试/退出时调用）。"""
         self._flush_stop.set()
+        self._flush_requested.set()
         thread = self._flush_thread
         if (
             thread is not None
@@ -196,6 +206,7 @@ class ChecksumService:
     def _remember(
         self, checksum: FileChecksum, *, defer_persist: bool | None = None
     ) -> None:
+        del defer_persist  # 所有路径统一后台批量写入，不再在前台同步落库
         key = self._cache_key(
             checksum.file_path,
             checksum.file_size,
@@ -208,40 +219,21 @@ class ChecksumService:
             while len(self._cache) > self._max_cache_size:
                 self._cache.popitem(last=False)
         if self._db_service is not None:
-            should_defer = (
-                self._is_persisting_deferred()
-                if defer_persist is None
-                else defer_persist
+            entry_key = (
+                checksum.file_path,
+                checksum.file_size,
+                checksum.mtime_ns,
+                checksum.algorithm.value,
             )
-            if should_defer:
-                entry_key = (
-                    checksum.file_path,
-                    checksum.file_size,
-                    checksum.mtime_ns,
-                    checksum.algorithm.value,
-                )
-                with self._pending_persistent_lock:
-                    self._pending_persistent[entry_key] = (
-                        *entry_key,
-                        checksum.hash_value,
-                    )
-                    pending_count = len(self._pending_persistent)
-                if pending_count >= self._flush_batch_size:
-                    self.flush_pending_persistent_cache()
-                else:
-                    self._ensure_flush_thread()
-                return
-            try:
-                self._db_service.put_checksum_cache(
-                    checksum.file_path,
-                    checksum.file_size,
-                    checksum.mtime_ns,
-                    checksum.algorithm.value,
+            with self._pending_persistent_lock:
+                self._pending_persistent[entry_key] = (
+                    *entry_key,
                     checksum.hash_value,
-                    limit=self._persistent_cache_size,
                 )
-            except Exception as exc:
-                logger.debug(f"写入持久化校验和缓存失败: {exc}")
+                pending_count = len(self._pending_persistent)
+            self._ensure_flush_thread()
+            if pending_count >= self._flush_batch_size:
+                self._flush_requested.set()
 
     def remember_checksum_for_path(
         self, checksum: FileChecksum, file_path: str

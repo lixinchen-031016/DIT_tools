@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import tempfile
 from datetime import datetime
 from typing import Any
 
@@ -341,14 +342,6 @@ class BackupJobRepository(BaseRepository):
             )
         )
         hasher = hashlib.sha256()
-        chunks: list[str] = []
-        for chunk in BackupJobRepository._iter_manifest_chunks(
-            job, snapshots, copy_rows
-        ):
-            hasher.update(chunk.encode("utf-8"))
-            chunks.append(chunk)
-        manifest_json = "".join(chunks)
-        manifest_hash = hasher.hexdigest()
         state = (
             "running"
             if job.status.value == "running"
@@ -356,6 +349,57 @@ class BackupJobRepository(BaseRepository):
             if strict_ready
             else "incomplete"
         )
+        committed_at = (
+            job.completed_at.isoformat() if strict_ready and job.completed_at else None
+        )
+        with tempfile.TemporaryFile(mode="w+b") as spool:
+            total_bytes = 0
+            for chunk in BackupJobRepository._iter_manifest_chunks(
+                job, snapshots, copy_rows
+            ):
+                data = chunk.encode("utf-8")
+                hasher.update(data)
+                spool.write(data)
+                total_bytes += len(data)
+            manifest_hash = hasher.hexdigest()
+            blob_open = getattr(conn, "blobopen", None)
+            if callable(blob_open) and total_bytes > 0:
+                # 增量 blob 写入：清单再大也只在 Python 侧保留单个 chunk，
+                # 不构造完整 JSON 字符串。
+                conn.execute(
+                    """INSERT OR REPLACE INTO backup_job_manifests
+                       (job_id, version, state, strict_ready, manifest_hash,
+                        manifest_json, committed_at)
+                       VALUES (?, 1, ?, 0, ?, zeroblob(?), ?)""",
+                    (
+                        job.job_id,
+                        state,
+                        manifest_hash,
+                        total_bytes,
+                        committed_at,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT rowid FROM backup_job_manifests WHERE job_id = ?",
+                    (job.job_id,),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("写入 manifest 后无法读取 rowid")
+                spool.seek(0)
+                with conn.blobopen(
+                    "backup_job_manifests",
+                    "manifest_json",
+                    row["rowid"],
+                    readonly=False,
+                ) as blob:
+                    while True:
+                        chunk = spool.read(64 * 1024)
+                        if not chunk:
+                            break
+                        blob.write(chunk)
+                return
+            spool.seek(0)
+            manifest_json = spool.read().decode("utf-8")
         conn.execute(
             """INSERT OR REPLACE INTO backup_job_manifests
                (job_id, version, state, strict_ready, manifest_hash, manifest_json, committed_at)
@@ -366,33 +410,105 @@ class BackupJobRepository(BaseRepository):
                 0,
                 manifest_hash,
                 manifest_json,
-                job.completed_at.isoformat()
-                if strict_ready and job.completed_at
-                else None,
+                committed_at,
             ),
         )
+
+    @staticmethod
+    def _manifest_digest(conn, job_id: str, _unused: str | None = None) -> str | None:
+        """流式计算 manifest_json 的 SHA-256，避免整份加载进内存。"""
+        row = conn.execute(
+            "SELECT rowid FROM backup_job_manifests WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        hasher = hashlib.sha256()
+        blob_open = getattr(conn, "blobopen", None)
+        if callable(blob_open):
+            try:
+                with conn.blobopen(
+                    "backup_job_manifests",
+                    "manifest_json",
+                    row["rowid"],
+                    readonly=True,
+                ) as blob:
+                    while True:
+                        chunk = blob.read(64 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                return hasher.hexdigest()
+            except Exception as exc:
+                logger.debug(f"流式读取 manifest 失败，降级为整列读取: {exc}")
+        value = conn.execute(
+            "SELECT manifest_json FROM backup_job_manifests WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()["manifest_json"]
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        if isinstance(value, (bytes, bytearray)):
+            hasher.update(value)
+            return hasher.hexdigest()
+        return None
+
+    def iter_manifest_json_chunks(self, job_id: str, chunk_size: int = 64 * 1024):
+        """按块流式读取 manifest JSON，供外部按需解析/校验。"""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT rowid, length(manifest_json) AS byte_length "
+                "FROM backup_job_manifests WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            blob_open = getattr(conn, "blobopen", None)
+            if callable(blob_open):
+                try:
+                    with conn.blobopen(
+                        "backup_job_manifests",
+                        "manifest_json",
+                        row["rowid"],
+                        readonly=True,
+                    ) as blob:
+                        while True:
+                            chunk = blob.read(max(1024, int(chunk_size)))
+                            if not chunk:
+                                return
+                            yield bytes(chunk)
+                    return
+                except Exception as exc:
+                    logger.debug(f"流式读取 manifest 失败，降级为整列读取: {exc}")
+            value = conn.execute(
+                "SELECT manifest_json FROM backup_job_manifests WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()["manifest_json"]
+            if isinstance(value, str):
+                value = value.encode("utf-8")
+            if isinstance(value, (bytes, bytearray)):
+                for offset in range(0, len(value), max(1024, int(chunk_size))):
+                    yield bytes(value[offset : offset + max(1024, int(chunk_size))])
 
     def commit_manifest(self, job_id: str) -> bool:
         """确认清单哈希和全部必需副本后，提交严格交付状态。"""
         try:
             with self._database._critical_transaction() as conn:
                 row = conn.execute(
-                    """SELECT m.manifest_json, m.manifest_hash, j.status, j.targets_json
+                    """SELECT m.manifest_hash, j.status, j.targets_json
                        FROM backup_job_manifests m JOIN backup_jobs j USING (job_id)
                        WHERE m.job_id = ?""",
                     (job_id,),
                 ).fetchone()
                 if row is None or row["status"] != "completed":
                     return False
-                document = json.loads(row["manifest_json"])
-                canonical = json.dumps(
-                    document,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                digest = self._manifest_digest(conn, job_id, row["manifest_hash"])
                 targets = json.loads(row["targets_json"] or "[]")
+                file_stats = conn.execute(
+                    """SELECT COUNT(*) AS file_count,
+                              COALESCE(SUM(CASE WHEN checksum IS NULL OR checksum = ''
+                                               THEN 1 ELSE 0 END), 0) AS missing_checksum
+                       FROM backup_job_files WHERE job_id = ?""",
+                    (job_id,),
+                ).fetchone()
                 copies = conn.execute(
                     """SELECT target_path, relative_path, state, destination_dev,
                               destination_ino, destination_size, destination_mtime_ns,
@@ -400,27 +516,26 @@ class BackupJobRepository(BaseRepository):
                        FROM backup_job_copies WHERE job_id = ?""",
                     (job_id,),
                 ).fetchall()
-                required_copies = len(document.get("files", [])) * len(targets)
+                file_count = int(file_stats["file_count"] or 0)
+                required_copies = file_count * len(targets)
                 candidate_is_valid = (
-                    digest == row["manifest_hash"]
+                    digest is not None
+                    and digest == row["manifest_hash"]
                     and bool(targets)
                     and all(
                         target.get("status") == "completed" and target.get("verified")
                         for target in targets
                     )
-                    and all(file.get("checksum") for file in document.get("files", []))
+                    and file_count > 0
+                    and int(file_stats["missing_checksum"] or 0) == 0
                     and len(copies) == required_copies
-                    and all(copy["state"] == "committed" for copy in copies)
+                    and all(
+                        copy["state"] == "committed" and copy["checksum"]
+                        for copy in copies
+                    )
                 )
                 if candidate_is_valid:
-                    manifest_copies = {
-                        (item["target_path"], item["relative_path"]): item
-                        for item in document.get("copies", [])
-                    }
                     for copy in copies:
-                        declared = manifest_copies.get(
-                            (copy["target_path"], copy["relative_path"])
-                        )
                         if any(
                             copy[column] is None
                             for column in (
@@ -433,24 +548,13 @@ class BackupJobRepository(BaseRepository):
                         ):
                             candidate_is_valid = False
                             break
-                        identity = (
-                            declared.get("destination_identity", {}) if declared else {}
-                        )
-                        if (
-                            declared is None
-                            or declared.get("state") != "committed"
-                            or declared.get("checksum") != copy["checksum"]
-                            or identity.get("device") != copy["destination_dev"]
-                            or identity.get("inode") != copy["destination_ino"]
-                            or identity.get("size") != copy["destination_size"]
-                            or identity.get("mtime_ns") != copy["destination_mtime_ns"]
-                            or identity.get("ctime_ns") != copy["destination_ctime_ns"]
-                        ):
+                        try:
+                            root = local_path(copy["target_path"]).resolve()
+                            destination = contained_path(root, copy["relative_path"])
+                            stat = destination.stat()
+                        except (OSError, ValueError):
                             candidate_is_valid = False
                             break
-                        root = local_path(copy["target_path"]).resolve()
-                        destination = contained_path(root, copy["relative_path"])
-                        stat = destination.stat()
                         if (
                             not destination.is_file()
                             or destination.is_symlink()
@@ -506,6 +610,81 @@ class BackupJobRepository(BaseRepository):
             "manifest_hash": row["manifest_hash"],
             "committed_at": row["committed_at"],
             "document": document,
+        }
+
+    def get_failed_summary(self, job_id: str, limit: int = 200) -> dict | None:
+        """按需读取失败文件摘要（只查失败副本行/失败清单，不加载完整作业）。"""
+        page_limit = max(1, int(limit))
+        with self._connection() as conn:
+            job_row = conn.execute(
+                """SELECT status, targets_json, failed_files_json
+                   FROM backup_jobs WHERE job_id = ?""",
+                (job_id,),
+            ).fetchone()
+            if job_row is None:
+                return None
+            total_failed = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM backup_job_copies
+                       WHERE job_id = ? AND state IN ('failed', 'unverified')""",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+            ledger_rows = conn.execute(
+                """SELECT target_path, relative_path, error
+                   FROM backup_job_copies
+                   WHERE job_id = ? AND state IN ('failed', 'unverified')
+                   ORDER BY target_path, relative_path LIMIT ?""",
+                (job_id, page_limit),
+            ).fetchall()
+        failed_files = [
+            {
+                "target_path": row["target_path"],
+                "relative_path": row["relative_path"],
+                "error": row["error"] or "",
+            }
+            for row in ledger_rows
+        ]
+        total = total_failed
+        if total == 0:
+            # 兼容旧作业/直接保存的失败记录（无副本账本行）
+            fallback: list[dict] = []
+            try:
+                failed_payload = json.loads(job_row["failed_files_json"] or "[]")
+            except (json.JSONDecodeError, TypeError):
+                failed_payload = []
+            for entry in failed_payload:
+                target_path = entry.get("path", "")
+                for relative in entry.get("files", []) or []:
+                    fallback.append(
+                        {
+                            "target_path": target_path,
+                            "relative_path": relative,
+                            "error": "",
+                        }
+                    )
+            if not fallback:
+                try:
+                    targets = json.loads(job_row["targets_json"] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    targets = []
+                for target in targets:
+                    for relative in target.get("failed_files", []) or []:
+                        fallback.append(
+                            {
+                                "target_path": target.get("path", ""),
+                                "relative_path": relative,
+                                "error": "",
+                            }
+                        )
+            total = len(fallback)
+            failed_files = fallback[:page_limit]
+        return {
+            "job_id": job_id,
+            "status": job_row["status"],
+            "failed_total": total,
+            "truncated": total > len(failed_files),
+            "failed_files": failed_files,
         }
 
     def get_manifest_summary(self, job_id: str) -> dict | None:

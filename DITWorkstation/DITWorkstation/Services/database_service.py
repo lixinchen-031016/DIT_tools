@@ -85,6 +85,7 @@ class DatabaseService:
         )
         self._fts_available = False
         self._fts_uses_trigram = False
+        self._checksum_cache_flusher = None
         self._init_db()
         self.workspaces = WorkspaceRepository(self)
         self.templates = TemplateRepository(self)
@@ -432,6 +433,7 @@ class DatabaseService:
 
     def close_all(self):
         """关闭连接池中所有连接（测试/退出时调用）。"""
+        self._flush_checksum_cache_writer()
         with self._conns_lock:
             conns = [conn for _thread, conn in self._conns.values()]
             self._conns.clear()
@@ -2146,6 +2148,18 @@ class DatabaseService:
 
     # ===== 持久化校验和缓存 =====
 
+    def register_checksum_cache_flusher(self, flusher) -> None:
+        """注册后台校验和缓存写线程的刷盘回调，读取/关闭前保证可见性。"""
+        self._checksum_cache_flusher = flusher
+
+    def _flush_checksum_cache_writer(self) -> None:
+        flusher = getattr(self, "_checksum_cache_flusher", None)
+        if callable(flusher):
+            try:
+                flusher()
+            except Exception as exc:
+                logger.debug(f"刷盘校验和缓存失败: {exc}")
+
     def get_checksum_cache(
         self,
         file_path: str,
@@ -2153,6 +2167,7 @@ class DatabaseService:
         mtime_ns: int,
         algorithm: str,
     ) -> str | None:
+        self._flush_checksum_cache_writer()
         return self.checksum_cache.get(file_path, file_size, mtime_ns, algorithm)
 
     def put_checksum_cache(
@@ -2174,6 +2189,7 @@ class DatabaseService:
         )
 
     def clear_checksum_cache(self) -> None:
+        self._flush_checksum_cache_writer()
         self.checksum_cache.clear()
 
     def put_checksum_cache_many(self, entries: list[tuple], limit: int) -> int:
@@ -2181,6 +2197,7 @@ class DatabaseService:
         return self.checksum_cache.put_many(entries, limit)
 
     def count_checksum_cache(self) -> int:
+        self._flush_checksum_cache_writer()
         return self.checksum_cache.count()
 
     # ===== 项目健康容量快照 =====
@@ -2244,6 +2261,14 @@ class DatabaseService:
     def get_backup_manifest_summary(self, job_id: str) -> dict | None:
         """读取 manifest 摘要（不反序列化完整 JSON）。"""
         return self.backup_jobs.get_manifest_summary(job_id)
+
+    def get_backup_failed_summary(self, job_id: str, limit: int = 200) -> dict | None:
+        """按需读取失败文件摘要，避免历史列表选中时加载完整作业/清单。"""
+        return self.backup_jobs.get_failed_summary(job_id, limit=limit)
+
+    def iter_backup_manifest_json_chunks(self, job_id: str, chunk_size: int = 65536):
+        """流式读取 manifest JSON 原始字节块。"""
+        return self.backup_jobs.iter_manifest_json_chunks(job_id, chunk_size)
 
     def iter_backup_manifest_files(self, job_id: str, batch_size: int = 500):
         """流式读取 manifest 文件行。"""

@@ -108,6 +108,103 @@ class MediaImportService:
         )
         return files
 
+    def _scan_extensions(
+        self,
+        *,
+        include_images: bool = True,
+        include_videos: bool = True,
+        include_raw: bool = True,
+        include_audio: bool = False,
+    ) -> list[str]:
+        extensions: list[str] = []
+        if include_images:
+            extensions.extend(config.image_extensions)
+        if include_videos:
+            extensions.extend(config.video_extensions)
+        if include_raw:
+            extensions.extend(config.raw_extensions)
+        if include_audio:
+            extensions.extend(config.audio_extensions)
+        return extensions
+
+    def scan_media_folder_streaming(
+        self,
+        folder: str,
+        *,
+        recursive: bool = True,
+        include_images: bool = True,
+        include_videos: bool = True,
+        include_raw: bool = True,
+        include_audio: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str, float, str], None] | None = None,
+        batch_callback: Callable[[list[tuple[str, int, float, str]]], None]
+        | None = None,
+        cloud_placeholders: list[str] | None = None,
+        batch_size: int | None = None,
+    ) -> dict:
+        """流式扫描媒体目录，按批回调记录且不保留全量文件列表/元数据字典。
+
+        每条记录为 ``(path, size, mtime, asset_type_value)``。适合数十万级
+        目录的导入页增量渲染；需要完整列表的旧调用方继续使用
+        ``scan_media_folder_with_metadata``。
+        """
+        folder_path = Path(folder)
+        if not folder_path.exists():
+            raise FileNotFoundError(f"文件夹不存在: {folder}")
+        extensions = self._scan_extensions(
+            include_images=include_images,
+            include_videos=include_videos,
+            include_raw=include_raw,
+            include_audio=include_audio,
+        )
+        if not extensions:
+            return {"count": 0, "total_size": 0, "cloud_placeholders": []}
+        placeholders = cloud_placeholders if cloud_placeholders is not None else []
+        threshold = max(1, int(batch_size or config.scan_batch_size))
+        batch: list[tuple[str, int, float, str]] = []
+        total_count = 0
+        total_size = 0
+
+        def flush_batch() -> None:
+            nonlocal batch
+            if batch and batch_callback is not None:
+                batch_callback(batch)
+            batch = []
+
+        for file_path, item_stat in iter_scan_file_stats(
+            folder_path,
+            extensions,
+            recursive=recursive,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+            cloud_placeholder_callback=placeholders.append,
+            batch_size=threshold,
+        ):
+            asset_type = self.classify_media_type(str(file_path))
+            batch.append(
+                (
+                    str(file_path),
+                    item_stat.st_size,
+                    item_stat.st_mtime,
+                    asset_type.value,
+                )
+            )
+            total_count += 1
+            total_size += item_stat.st_size
+            if len(batch) >= threshold:
+                flush_batch()
+        flush_batch()
+        logger.info(
+            f"流式扫描文件夹完成: {folder}, 发现 {total_count} 个媒体文件"
+            + (f", 跳过云占位 {len(placeholders)} 个" if placeholders else "")
+        )
+        return {
+            "count": total_count,
+            "total_size": total_size,
+            "cloud_placeholders": list(placeholders),
+        }
+
     def scan_media_folder_with_metadata(
         self,
         folder: str,
@@ -141,15 +238,12 @@ class MediaImportService:
         if not folder_path.exists():
             raise FileNotFoundError(f"文件夹不存在: {folder}")
 
-        extensions = []
-        if include_images:
-            extensions.extend(config.image_extensions)
-        if include_videos:
-            extensions.extend(config.video_extensions)
-        if include_raw:
-            extensions.extend(config.raw_extensions)
-        if include_audio:
-            extensions.extend(config.audio_extensions)
+        extensions = self._scan_extensions(
+            include_images=include_images,
+            include_videos=include_videos,
+            include_raw=include_raw,
+            include_audio=include_audio,
+        )
 
         if not extensions:
             return [], {}

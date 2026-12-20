@@ -1507,6 +1507,7 @@ class LibraryView(RefreshOnShowView):
     def _on_asset_selected(self, *_args):
         index = self.asset_table.currentIndex()
         if not index.isValid():
+            self._cancel_thumbnail_generation()
             self.current_asset = None
             self.refresh_exif_btn.setEnabled(False)
             self._sync_rating_buttons(None)
@@ -1528,6 +1529,7 @@ class LibraryView(RefreshOnShowView):
             self.current_file_label.setText(self.current_asset.file_name)
             self._display_properties(self.current_asset)
             if is_missing:
+                self._cancel_thumbnail_generation()
                 self.missing_banner.setText(
                     "⚠ 文件已丢失：该素材在磁盘上不存在，可能已被移动或删除。"
                 )
@@ -1540,6 +1542,7 @@ class LibraryView(RefreshOnShowView):
         self._update_batch_state()
 
     def _reset_detail(self):
+        self._cancel_thumbnail_generation()
         self.current_asset = None
         self.refresh_exif_btn.setEnabled(False)
         self._sync_rating_buttons(None)
@@ -1562,12 +1565,33 @@ class LibraryView(RefreshOnShowView):
         )
         self._refresh_asset_summary()
 
+    def _cancel_thumbnail_generation(self):
+        """使旧代次缩略图任务失效并取消，避免快速切换素材时旧图覆盖新图。"""
+        start_generation = getattr(self.thumbnail_service, "start_generation", None)
+        if callable(start_generation):
+            start_generation()
+
     def _request_thumbnail(self, asset):
         self.thumbnail_label.setPixmap(QPixmap())
         self.thumbnail_label.setText("生成缩略图中…")
-        pix = self.thumbnail_service.get_thumbnail(
-            asset.asset_id, asset.file_path, asset.asset_type, SIZE_LARGE
-        )
+        start_generation = getattr(self.thumbnail_service, "start_generation", None)
+        generation: int | None = None
+        if callable(start_generation):
+            generated = start_generation()
+            if isinstance(generated, int):
+                generation = generated
+        if generation is None:
+            pix = self.thumbnail_service.get_thumbnail(
+                asset.asset_id, asset.file_path, asset.asset_type, SIZE_LARGE
+            )
+        else:
+            pix = self.thumbnail_service.get_thumbnail(
+                asset.asset_id,
+                asset.file_path,
+                asset.asset_type,
+                SIZE_LARGE,
+                generation=generation,
+            )
         if pix is not None:
             self._apply_thumbnail(asset.asset_id, pix)
 

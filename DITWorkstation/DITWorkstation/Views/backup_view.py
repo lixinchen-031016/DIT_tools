@@ -650,19 +650,23 @@ class BackupView(RefreshOnShowView):
             return
         job_id = job_id_item.data(Qt.UserRole)
         try:
-            job = self.backup_service.load_job(job_id)
+            summary = self.db_service.get_backup_failed_summary(job_id, limit=50)
         except Exception as e:
-            self._log(f"加载备份作业失败 {job_id}: {e}")
+            self._log(f"加载备份失败摘要失败 {job_id}: {e}")
             return
-        if job is None:
+        if summary is None:
             return
-        failed = [f"{t.name} / {rel}" for t in job.targets for rel in t.failed_files]
-        if failed:
-            shown = "\n".join(failed[:50])
-            if len(failed) > 50:
-                shown += f"\n…（共 {len(failed)} 个文件）"
+        failed_rows = summary.get("failed_files", [])
+        failed_total = int(summary.get("failed_total", 0))
+        if failed_total:
+            shown = "\n".join(
+                f"{Path(item['target_path']).name} / {item['relative_path']}"
+                for item in failed_rows[:50]
+            )
+            if failed_total > len(failed_rows[:50]):
+                shown += f"\n…（共 {failed_total} 个文件）"
             self.history_failed_label.setText(shown)
-            if job.status.value in ("partial", "failed"):
+            if summary.get("status") in ("partial", "failed"):
                 self.retry_btn.setEnabled(True)
         else:
             self.history_failed_label.setText("该作业无失败文件记录")

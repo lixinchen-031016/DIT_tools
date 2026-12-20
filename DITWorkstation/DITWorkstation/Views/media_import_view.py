@@ -89,9 +89,13 @@ class ScanFileTableModel(QAbstractTableModel):
         from DITWorkstation.App import config
 
         self._all_records: list[tuple[str, int, float, str]] = []
+        self._base_records: list[tuple[str, int, float, str]] = []
         self.records: list[tuple[str, int, float, str]] = []
         self.checked = bytearray()
         self.checked_count = 0
+        self.selected_bytes = 0
+        self._current_bytes = 0
+        self._filter_range: tuple[float, float] | None = None
         self._page_size = max(1, int(page_size or config.import_page_size))
         self._page_index = 0
 
@@ -100,8 +104,88 @@ class ScanFileTableModel(QAbstractTableModel):
         return len(self._all_records)
 
     @property
+    def base_count(self) -> int:
+        return len(self._base_records)
+
+    @property
     def total_size(self) -> int:
-        return sum(record[1] for record in self._all_records)
+        return self._current_bytes
+
+    def begin_streaming(self, filter_range: tuple[float, float] | None = None):
+        """开始流式扫描：清空旧数据，后续按批追加并增量刷新当前页。"""
+        self.beginResetModel()
+        self._base_records = []
+        self._all_records = []
+        self._filter_range = filter_range
+        self.checked = bytearray()
+        self.checked_count = 0
+        self.selected_bytes = 0
+        self._current_bytes = 0
+        self._page_index = 0
+        self._refresh_page()
+        self.endResetModel()
+        self.selection_changed.emit()
+
+    def append_batch(self, records):
+        """增量追加一批扫描记录，只对当前可见页触发行插入信号。"""
+        if not records:
+            return
+        batch = list(records)
+        if self._filter_range is not None:
+            start_ts, end_ts = self._filter_range
+            accepted = [r for r in batch if start_ts <= r[2] <= end_ts]
+        else:
+            accepted = batch
+        self._base_records.extend(batch)
+        if not accepted:
+            return
+        old_visible = len(self.records)
+        self._all_records.extend(accepted)
+        count = len(accepted)
+        self.checked.extend(b"\x01" * count)
+        self.checked_count += count
+        added_bytes = sum(record[1] for record in accepted)
+        self.selected_bytes += added_bytes
+        self._current_bytes += added_bytes
+        page_start = self._page_index * self._page_size
+        new_visible = max(
+            0,
+            min(len(self._all_records), page_start + self._page_size) - page_start,
+        )
+        if new_visible > old_visible:
+            self.beginInsertRows(QModelIndex(), old_visible, new_visible - 1)
+            self._refresh_page()
+            self.endInsertRows()
+        else:
+            self._refresh_page()
+        self.selection_changed.emit()
+
+    def filter_by_mtime(self, start_ts: float | None, end_ts: float | None) -> int:
+        """按修改时间过滤（None 表示清除过滤），返回当前显示数据集条数。"""
+        self.beginResetModel()
+        if start_ts is None or end_ts is None:
+            self._filter_range = None
+            self._all_records = list(self._base_records)
+        else:
+            self._filter_range = (float(start_ts), float(end_ts))
+            self._all_records = [
+                record
+                for record in self._base_records
+                if self._filter_range[0] <= record[2] <= self._filter_range[1]
+            ]
+        self._page_index = 0
+        self.checked = bytearray(b"\x01") * len(self._all_records)
+        self.checked_count = len(self._all_records)
+        self._current_bytes = sum(record[1] for record in self._all_records)
+        self.selected_bytes = self._current_bytes
+        self._refresh_page()
+        self.endResetModel()
+        self.selection_changed.emit()
+        return len(self._all_records)
+
+    def selection_snapshot(self):
+        """在 UI 线程快速拷贝勾选位图，耗时路径可由后台线程提取路径。"""
+        return self._all_records, bytes(self.checked)
 
     @property
     def page_size(self) -> int:
@@ -207,16 +291,22 @@ class ScanFileTableModel(QAbstractTableModel):
         self.checked[global_index] = checked
         if checked != previous:
             self.checked_count += 1 if checked else -1
+            record_size = self._all_records[global_index][1]
+            self.selected_bytes += record_size if checked else -record_size
         self.dataChanged.emit(index, index, [Qt.CheckStateRole])
         self.selection_changed.emit()
         return True
 
     def replace_records(self, records):
         self.beginResetModel()
-        self._all_records = list(records)
+        self._base_records = list(records)
+        self._all_records = list(self._base_records)
+        self._filter_range = None
         self._page_index = 0
         self.checked = bytearray(b"\x01") * len(self._all_records)
         self.checked_count = len(self._all_records)
+        self._current_bytes = sum(record[1] for record in self._all_records)
+        self.selected_bytes = self._current_bytes
         self._refresh_page()
         self.endResetModel()
         self.selection_changed.emit()
@@ -227,18 +317,13 @@ class ScanFileTableModel(QAbstractTableModel):
         ]
 
     def selected_stats(self) -> tuple[int, int]:
-        """返回 (已选数量, 已选总字节数)，用于后台预检。"""
-        count = 0
-        total_size = 0
-        for index, record in enumerate(self._all_records):
-            if self.checked[index]:
-                count += 1
-                total_size += record[1]
-        return count, total_size
+        """返回 (已选数量, 已选总字节数)，增量维护 O(1) 读取。"""
+        return self.checked_count, self.selected_bytes
 
     def set_all_checked(self, checked):
         self.checked = bytearray([int(checked)]) * len(self._all_records)
         self.checked_count = len(self._all_records) if checked else 0
+        self.selected_bytes = self._current_bytes if checked else 0
         if self.records:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -250,6 +335,7 @@ class ScanFileTableModel(QAbstractTableModel):
     def invert_checked(self):
         self.checked = bytearray(1 - state for state in self.checked)
         self.checked_count = len(self._all_records) - self.checked_count
+        self.selected_bytes = self._current_bytes - self.selected_bytes
         if self.records:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -310,6 +396,7 @@ class MediaImportView(RefreshOnShowView):
     _byte_progress = Signal(int, int, float)
     _preflight_done = Signal(object)
     _preflight_error = Signal(str)
+    _scan_batch_ready = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -332,6 +419,7 @@ class MediaImportView(RefreshOnShowView):
         self._scan_vm.finished.connect(self._on_scan_finished)
         self._scan_vm.error.connect(self._on_scan_error)
         self._scan_vm.progress.connect(self._on_scan_progress)
+        self._scan_batch_ready.connect(self._on_scan_batch)
         self._cancel_requested = False
         # 扫描得到的全部文件（含 stat 信息），时间筛选时在此列表上过滤，
         # 避免每次调整时间范围都重新扫描存储卡。
@@ -995,6 +1083,16 @@ class MediaImportView(RefreshOnShowView):
         self.scan_btn.setEnabled(False)
         self.cancel_scan_btn.setEnabled(True)
         self.status_banner.set_status("info", "正在扫描源目录…")
+        self._all_scanned_files = []
+        self._scan_metadata = {}
+        filter_range = None
+        if self.time_filter_check.isChecked():
+            start = cast(datetime, self.start_time_edit.dateTime().toPython())
+            end = cast(datetime, self.end_time_edit.dateTime().toPython())
+            filter_range = (start.timestamp(), end.timestamp())
+        self.files_model.begin_streaming(filter_range)
+        self.files_label.setText("扫描中… 已发现 0 个文件")
+        self._update_pagination_controls()
         self._scan_vm.start(
             self._scan_media_folder,
             folder,
@@ -1024,7 +1122,7 @@ class MediaImportView(RefreshOnShowView):
     ):
         risky_source, risk_reason = is_network_or_synced_path(folder)
         cloud_placeholders: list[str] = []
-        files, metadata = self.import_service.scan_media_folder_with_metadata(
+        summary = self.import_service.scan_media_folder_streaming(
             folder,
             recursive=recursive,
             include_images=include_images,
@@ -1032,20 +1130,32 @@ class MediaImportView(RefreshOnShowView):
             include_raw=include_raw,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
+            batch_callback=lambda batch: self._scan_batch_ready.emit(batch),
             cloud_placeholders=cloud_placeholders,
         )
-        total_size = 0
-        for file_path in files:
-            if cancel_check and cancel_check():
-                raise InterruptedError("文件扫描已取消")
-            total_size += metadata.get(str(file_path), (0, 0.0))[0]
         return (
-            files,
-            metadata,
-            total_size,
+            int(summary.get("count", 0)),
+            int(summary.get("total_size", 0)),
             risk_reason if risky_source else "",
             cloud_placeholders,
         )
+
+    @Slot(object)
+    def _on_scan_batch(self, batch):
+        type_map = {
+            "image": "🖼️ 图片",
+            "video": "🎬 视频",
+            "raw": "📷 RAW",
+            "audio": "🎵 音频",
+            "other": "📄 其他",
+        }
+        rows = [
+            (record[0], record[1], record[2], type_map.get(record[3], record[3]))
+            for record in batch
+        ]
+        self.files_model.append_batch(rows)
+        self._update_pagination_controls()
+        self.files_label.setText(f"扫描中… 已发现 {self.files_model.base_count} 个文件")
 
     @Slot(str, float, str)
     def _on_scan_progress(self, _target, _fraction, message):
@@ -1053,19 +1163,31 @@ class MediaImportView(RefreshOnShowView):
 
     @Slot(object)
     def _on_scan_finished(self, result):
-        if isinstance(result, tuple) and len(result) >= 4:
+        if not (isinstance(result, tuple) and len(result) >= 4):
+            return
+        streaming_result = isinstance(result[0], int)
+        if streaming_result:
+            file_count = result[0]
+            total_size = result[1]
+            risk_reason = result[2]
+            placeholders = result[3] if len(result) > 3 else []
+        else:
             files = result[0]
             self._scan_metadata = result[1]
             total_size = result[2]
             risk_reason = result[3]
             placeholders = result[4] if len(result) > 4 else []
-        else:
-            return
+            self._all_scanned_files = files
+            file_count = len(files)
         self._cloud_placeholders = list(placeholders or [])
         self.scan_btn.setEnabled(True)
         self.cancel_scan_btn.setEnabled(False)
-        self._all_scanned_files = files
         self._apply_time_filter()
+        displayed_count = self.files_model.total_count
+        if not streaming_result:
+            file_count = displayed_count
+        else:
+            file_count = max(file_count, displayed_count)
         placeholder_note = ""
         manifest_path = ""
         if self._cloud_placeholders:
@@ -1081,7 +1203,7 @@ class MediaImportView(RefreshOnShowView):
                 self._log(f"  跳过云占位: {item}")
         self.status_banner.set_status(
             "warning" if risk_reason else "success",
-            f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}"
+            f"扫描完成：发现 {file_count} 个媒体文件，总大小 {format_size(total_size)}"
             + placeholder_note
             + (
                 f"。源目录位于{risk_reason}，读取可能触发云端下载或网络等待。"
@@ -1090,7 +1212,7 @@ class MediaImportView(RefreshOnShowView):
             ),
         )
         self._log(
-            f"扫描完成: 发现 {len(files)} 个媒体文件, 总大小 {format_size(total_size)}"
+            f"扫描完成: 发现 {file_count} 个媒体文件, 总大小 {format_size(total_size)}"
             + placeholder_note
         )
 
@@ -1146,35 +1268,52 @@ class MediaImportView(RefreshOnShowView):
         self.end_time_edit.setDateTime(now)
 
     def _apply_time_filter(self):
-        """根据时间筛选条件，从全量列表中过滤文件并刷新表格。
-
-        若未启用时间筛选，显示全部文件；启用时按文件修改时间筛选。
-        """
-        if not self._all_scanned_files:
+        """根据时间筛选条件过滤模型数据（流式扫描路径不保留全量文件列表）。"""
+        if self._all_scanned_files:
+            # 兼容旧调用/测试直接注入 _all_scanned_files 的路径
+            if self.time_filter_check.isChecked():
+                start = cast(datetime, self.start_time_edit.dateTime().toPython())
+                end = cast(datetime, self.end_time_edit.dateTime().toPython())
+                start_timestamp = start.timestamp()
+                end_timestamp = end.timestamp()
+                filtered = []
+                for f in self._all_scanned_files:
+                    metadata = self._scan_metadata.get(str(f))
+                    if (
+                        metadata is None
+                        or start_timestamp <= metadata[1] <= end_timestamp
+                    ):
+                        filtered.append(f)
+                self._display_files(filtered)
+                self.files_label.setText(
+                    f"共 {len(filtered)} 个文件"
+                    f"（已从 {len(self._all_scanned_files)} 个中筛选）"
+                )
+            else:
+                self._display_files(self._all_scanned_files)
+                self.files_label.setText(f"共 {len(self._all_scanned_files)} 个文件")
+            self._update_selected_label()
             return
 
+        if self.files_model.base_count == 0:
+            self.files_label.setText("共 0 个文件")
+            self._update_pagination_controls()
+            self._update_selected_label()
+            return
         if self.time_filter_check.isChecked():
             start = cast(datetime, self.start_time_edit.dateTime().toPython())
             end = cast(datetime, self.end_time_edit.dateTime().toPython())
-            start_timestamp = start.timestamp()
-            end_timestamp = end.timestamp()
-            filtered = []
-            for f in self._all_scanned_files:
-                metadata = self._scan_metadata.get(str(f))
-                if metadata is None:
-                    filtered.append(f)
-                    continue
-                if start_timestamp <= metadata[1] <= end_timestamp:
-                    filtered.append(f)
-            self._display_files(filtered)
+            filtered_count = self.files_model.filter_by_mtime(
+                start.timestamp(), end.timestamp()
+            )
             self.files_label.setText(
-                f"共 {len(filtered)} 个文件"
-                f"（已从 {len(self._all_scanned_files)} 个中筛选）"
+                f"共 {filtered_count} 个文件"
+                f"（已从 {self.files_model.base_count} 个中筛选）"
             )
         else:
-            self._display_files(self._all_scanned_files)
-            self.files_label.setText(f"共 {len(self._all_scanned_files)} 个文件")
-
+            total = self.files_model.filter_by_mtime(None, None)
+            self.files_label.setText(f"共 {total} 个文件")
+        self._update_pagination_controls()
         self._update_selected_label()
 
     def _schedule_time_filter(self):
@@ -1305,10 +1444,11 @@ class MediaImportView(RefreshOnShowView):
         if self._is_preflight_running() or self.task_vm.is_running():
             return
 
-        selected_files = self._selected_files()
-        if not selected_files:
+        if self.files_model.checked_count == 0:
             QMessageBox.warning(self, "提示", "请先勾选要导入的文件（第一列勾选框）")
             return
+        # 仅快速拷贝勾选位图；数十万条路径的提取移到后台预检线程
+        records_snapshot, checked_snapshot = self.files_model.selection_snapshot()
 
         copy_to_workspace = self.copy_mode_check.isChecked()
         workspace_dir = None
@@ -1335,6 +1475,11 @@ class MediaImportView(RefreshOnShowView):
 
         def run_preflight() -> None:
             try:
+                selected_files = [
+                    record[0]
+                    for index, record in enumerate(records_snapshot)
+                    if checked_snapshot[index]
+                ]
                 preflight = self.import_service.preflight_import(
                     selected_files,
                     copy_to_workspace=copy_to_workspace,

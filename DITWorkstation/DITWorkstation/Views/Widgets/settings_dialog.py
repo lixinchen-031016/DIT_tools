@@ -518,7 +518,7 @@ class SettingsDialog(QDialog):
                 import_persistence_mode=self.persistence_mode_combo.currentData()
             )
         )
-        performance_form.addRow("导入持久化档位:", self.persistence_mode_combo)
+        performance_form.addRow("复制持久化档位:", self.persistence_mode_combo)
 
         self.metadata_mode_combo = QComboBox()
         self.metadata_mode_combo.addItem("快速登记（仅文件信息）", "fast")

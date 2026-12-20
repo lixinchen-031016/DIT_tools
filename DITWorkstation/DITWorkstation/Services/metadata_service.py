@@ -12,10 +12,11 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from DITWorkstation.Models import MediaMetadata, VideoMetadata
 from DITWorkstation.Utils import logger
@@ -41,6 +42,111 @@ _TAG_LENS_MODEL = 0xA434
 # IFD0 的 ImageWidth/ImageLength 对部分 RAW（如 Nikon NEF）记录的是内嵌缩略图
 # 尺寸（160x120），不能当作主图尺寸；低于该阈值的尺寸改由 RAW 解码兜底。
 _MIN_PRIMARY_DIMENSION = 1000
+
+
+class _MetadataPoolTask:
+    __slots__ = ("cancelled", "done", "error", "func", "result")
+
+    def __init__(self, func: Any):
+        self.func = func
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.cancelled = False
+
+
+class _BoundedDaemonExecutor:
+    """固定线程数的守护线程池；超时仅取消等待任务，不无限新建线程。
+
+    遇到损坏/挂起的元数据解析时，最多占用固定数量线程，其他任务超时后
+    被移出队列并转交后台回填队列，避免 TB 级坏文件导致线程无限增长。
+    """
+
+    def __init__(self, max_workers: int = 4):
+        self._tasks: deque[_MetadataPoolTask] = deque()
+        self._cond = threading.Condition()
+        self._closed = False
+        self._threads: list[threading.Thread] = []
+        for index in range(max(1, int(max_workers))):
+            thread = threading.Thread(
+                target=self._worker,
+                name=f"dit-metadata-reader-{index}",
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def submit(self, func: Any) -> _MetadataPoolTask:
+        task = _MetadataPoolTask(func)
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("元数据线程池已关闭")
+            self._tasks.append(task)
+            self._cond.notify()
+        return task
+
+    def cancel(self, task: _MetadataPoolTask) -> None:
+        with self._cond:
+            task.cancelled = True
+            try:
+                self._tasks.remove(task)
+            except ValueError:
+                # 已开始执行；结果将被调用方忽略，执行线程自然收敛
+                pass
+
+    def run(self, func: Any, timeout: float) -> Any:
+        task = self.submit(func)
+        if not task.done.wait(max(0.001, timeout)):
+            self.cancel(task)
+            raise TimeoutError("元数据读取超时")
+        if task.cancelled:
+            raise TimeoutError("元数据读取超时")
+        if task.error is not None:
+            raise task.error
+        return task.result
+
+    def _worker(self) -> None:
+        while True:
+            with self._cond:
+                while not self._tasks and not self._closed:
+                    self._cond.wait(timeout=0.5)
+                if self._closed and not self._tasks:
+                    return
+                task = self._tasks.popleft()
+            if task.cancelled:
+                task.done.set()
+                continue
+            try:
+                task.result = task.func()
+            except BaseException as exc:
+                task.error = exc
+            finally:
+                task.done.set()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+_METADATA_POOL: _BoundedDaemonExecutor | None = None
+_METADATA_POOL_LOCK = threading.Lock()
+
+
+def _get_metadata_pool() -> _BoundedDaemonExecutor:
+    global _METADATA_POOL
+    with _METADATA_POOL_LOCK:
+        if _METADATA_POOL is None:
+            try:
+                from DITWorkstation.App import config
+
+                workers = max(2, int(getattr(config, "max_import_workers", 4)))
+            except Exception:
+                workers = 4
+            _METADATA_POOL = _BoundedDaemonExecutor(workers)
+        return _METADATA_POOL
+
+
 # RAW 扩展名白名单：仅这些格式需要 rawpy 尺寸兜底
 _RAW_EXTS = {
     ".cr2",
@@ -564,26 +670,8 @@ class MetadataService:
 
     @staticmethod
     def _call_with_timeout(func, timeout: float):
-        """在守护线程中执行可能阻塞的元数据解析，超时抛 TimeoutError。"""
-        result: list[tuple[str, object]] = []
-        done = threading.Event()
-
-        def runner() -> None:
-            try:
-                result.append(("ok", func()))
-            except BaseException as exc:
-                result.append(("err", exc))
-            finally:
-                done.set()
-
-        thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        if not done.wait(max(0.001, timeout)):
-            raise TimeoutError("元数据读取超时")
-        state, value = result[0]
-        if state == "err":
-            raise cast(BaseException, value)
-        return value
+        """在固定大小守护线程池中执行解析，超时抛 TimeoutError。"""
+        return _get_metadata_pool().run(func, timeout)
 
     def read_metadata_with_timeout(
         self, file_path: str, timeout: float = 5.0
@@ -845,17 +933,19 @@ def _xmp_escape(text: str) -> str:
 class MetadataBackfillQueue:
     """元数据超时回填队列：单后台线程低并发重试，避免阻塞导入主流程。"""
 
-    def __init__(self, max_retries: int = 2):
+    def __init__(self, max_retries: int = 2, max_queue_size: int = 5000):
         self._queue: list[dict] = []
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._pending = 0
         self._busy = False
         self._max_retries = max_retries
+        self._max_queue_size = max(1, int(max_queue_size))
         self._thread: threading.Thread | None = None
         self._stopped = False
         self._completed = 0
         self._failed = 0
+        self._dropped = 0
 
     @property
     def pending_count(self) -> int:
@@ -872,6 +962,11 @@ class MetadataBackfillQueue:
         with self._lock:
             return self._failed
 
+    @property
+    def dropped_count(self) -> int:
+        with self._lock:
+            return self._dropped
+
     def enqueue(
         self,
         *,
@@ -883,6 +978,12 @@ class MetadataBackfillQueue:
         timeout: float = 5.0,
     ) -> None:
         with self._lock:
+            if self._pending >= self._max_queue_size:
+                self._dropped += 1
+                logger.warning(
+                    f"元数据回填队列已满（{self._max_queue_size}），丢弃: {file_path}"
+                )
+                return
             self._pending += 1
             self._queue.append(
                 {

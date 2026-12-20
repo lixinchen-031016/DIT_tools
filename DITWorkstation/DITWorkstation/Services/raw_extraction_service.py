@@ -1,5 +1,6 @@
 """JPG筛选后RAW文件提取服务"""
 
+import inspect
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -194,11 +195,18 @@ class RawExtractionService:
                 dest = self._get_unique_dest(output, raw_path)
 
                 # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
-                src_checksum = self.checksum_service.copy_file_with_checksum(
+                copy_fn = self.checksum_service.copy_file_with_checksum
+                copy_kwargs: dict = {"cancel_check": self._is_cancelled}
+                try:
+                    if "persistence_mode" in inspect.signature(copy_fn).parameters:
+                        copy_kwargs["persistence_mode"] = config.import_persistence_mode
+                except (TypeError, ValueError):
+                    pass
+                src_checksum = copy_fn(
                     str(raw_path),
                     str(dest),
                     algorithm,
-                    cancel_check=self._is_cancelled,
+                    **copy_kwargs,
                 )
 
                 if verify:
