@@ -16,9 +16,24 @@ _WINDOWS_HIDDEN_ATTRS = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2) | getattr(
     stat, "FILE_ATTRIBUTE_SYSTEM", 0x4
 )
 _MACOS_PACKAGE_SUFFIXES = {
-    ".app", ".framework", ".bundle", ".plugin", ".kext", ".pkg", ".mpkg",
-    ".photoslibrary", ".fcpbundle", ".imovielibrary", ".logicx", ".band",
-    ".rtfd", ".pages", ".numbers", ".key", ".xcodeproj", ".xcworkspace",
+    ".app",
+    ".framework",
+    ".bundle",
+    ".plugin",
+    ".kext",
+    ".pkg",
+    ".mpkg",
+    ".photoslibrary",
+    ".fcpbundle",
+    ".imovielibrary",
+    ".logicx",
+    ".band",
+    ".rtfd",
+    ".pages",
+    ".numbers",
+    ".key",
+    ".xcodeproj",
+    ".xcworkspace",
 }
 
 
@@ -33,6 +48,7 @@ def scan_files(
     batch_size: int = 500,
     batch_callback: Callable[[list[Path]], None] | None = None,
     progress_callback: Callable[[str, float, str], None] | None = None,
+    cloud_placeholder_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
     """扫描文件，支持扩展名过滤、取消和分批回调。
 
@@ -48,6 +64,7 @@ def scan_files(
         include_hidden=include_hidden,
         cancel_check=cancel_check,
         progress_callback=progress_callback,
+        cloud_placeholder_callback=cloud_placeholder_callback,
     ):
         files.append(path)
         batch.append(path)
@@ -68,6 +85,7 @@ def iter_scan_files(
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str, float, str], None] | None = None,
+    cloud_placeholder_callback: Callable[[str], None] | None = None,
 ) -> Iterator[Path]:
     """惰性枚举目录中的文件，避免调用方为扫描结果保留完整列表。"""
     base = Path(root)
@@ -82,7 +100,13 @@ def iter_scan_files(
 
     allowed = {extension.lower() for extension in extensions} if extensions else None
     for path, is_file, _item_stat in _iter_scan_paths(
-        base, recursive, include_hidden, cancel_check, strict, progress_callback
+        base,
+        recursive,
+        include_hidden,
+        cancel_check,
+        strict,
+        progress_callback,
+        cloud_placeholder_callback,
     ):
         if cancel_check and cancel_check():
             raise InterruptedError("文件扫描已取消")
@@ -102,23 +126,49 @@ def iter_scan_file_stats(
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str, float, str], None] | None = None,
+    cloud_placeholder_callback: Callable[[str], None] | None = None,
+    batch_size: int | None = None,
+    batch_callback: Callable[[list[tuple[Path, os.stat_result]]], None] | None = None,
 ):
-    """Yield each visible file with the DirEntry stat already collected."""
+    """Yield each visible file with the DirEntry stat already collected.
+
+    可选 ``batch_callback`` 在遍历过程中按批回调 ``[(path, stat), ...]``，
+    让调用方可增量消费扫描结果，避免长扫描必须等全量结束才渲染。
+    """
     base = Path(root)
     if not base.exists():
         raise FileNotFoundError(f"目录不存在: {base}")
     allowed = {extension.lower() for extension in extensions} if extensions else None
+    batch: list[tuple[Path, os.stat_result]] = []
+    threshold = max(1, int(batch_size or 500))
     if base.is_file():
         if (allowed is None or base.suffix.lower() in allowed) and (
             include_hidden or not _is_hidden_path(base)
         ):
-            yield base, base.stat()
+            item = (base, base.stat())
+            yield item
+            if batch_callback is not None:
+                batch_callback([item])
         return
     for path, is_file, item_stat in _iter_scan_paths(
-        base, recursive, include_hidden, cancel_check, strict, progress_callback
+        base,
+        recursive,
+        include_hidden,
+        cancel_check,
+        strict,
+        progress_callback,
+        cloud_placeholder_callback,
     ):
         if is_file and (allowed is None or path.suffix.lower() in allowed):
-            yield path, item_stat
+            item = (path, item_stat)
+            yield item
+            if batch_callback is not None:
+                batch.append(item)
+                if len(batch) >= threshold:
+                    batch_callback(batch)
+                    batch = []
+    if batch_callback is not None and batch:
+        batch_callback(batch)
 
 
 def _iter_scan_paths(
@@ -128,6 +178,7 @@ def _iter_scan_paths(
     cancel_check: Callable[[], bool] | None = None,
     strict: bool = False,
     progress_callback: Callable[[str, float, str], None] | None = None,
+    cloud_placeholder_callback: Callable[[str], None] | None = None,
 ):
     """以可中断的 scandir 遍历返回路径，避免 rglob 卡住取消响应。"""
     pending = [base]
@@ -161,6 +212,8 @@ def _iter_scan_paths(
                             raise
                         continue
                     if is_cloud_placeholder(entry.path, item_stat):
+                        if cloud_placeholder_callback is not None:
+                            cloud_placeholder_callback(entry.path)
                         continue
                     if not include_hidden and _is_hidden_entry(entry, item_stat):
                         continue
@@ -174,9 +227,20 @@ def _iter_scan_paths(
                         and path.suffix.lower() in _MACOS_PACKAGE_SUFFIXES
                     ):
                         continue
-                    if is_dir and sys.platform == "darwin" and directory == Path("/") and path.name in {
-                        "System", "Library", "private", "Applications", "dev", "Network"
-                    }:
+                    if (
+                        is_dir
+                        and sys.platform == "darwin"
+                        and directory == Path("/")
+                        and path.name
+                        in {
+                            "System",
+                            "Library",
+                            "private",
+                            "Applications",
+                            "dev",
+                            "Network",
+                        }
+                    ):
                         continue
                     if is_dir and path.name in {
                         "System Volume Information",
@@ -187,7 +251,8 @@ def _iter_scan_paths(
                     now = time.monotonic()
                     if progress_callback and now - last_report >= 0.3:
                         progress_callback(
-                            str(directory), 0.0,
+                            str(directory),
+                            0.0,
                             f"已检查 {visited:,} 项，文件数据约 {total_bytes / 1024**3:.2f} GiB",
                         )
                         last_report = now
@@ -196,6 +261,13 @@ def _iter_scan_paths(
                             item_stat, "st_reparse_tag", 0
                         ) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003):
                             continue
+                        # 不跨越挂载点：避免扫描外置卷时误入系统/网络卷子树
+                        if path != base:
+                            try:
+                                if os.path.ismount(path):
+                                    continue
+                            except OSError:
+                                pass
                         child_dirs.append(path)
         except OSError:
             if strict:

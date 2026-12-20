@@ -252,9 +252,7 @@ class RawExtractionView(RefreshOnShowView):
         self.result_table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.Stretch
         )
-        self.result_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.Fixed
-        )
+        self.result_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
         self.result_table.setColumnWidth(2, 100)
         self.result_table.setMinimumHeight(120)
         result_layout.addWidget(self.result_table)
@@ -531,8 +529,22 @@ class RawExtractionView(RefreshOnShowView):
         Returns:
             (imported_count, log_inherited_count)
         """
-        # 建立 jpg_stem -> log_id 映射（从 DB 查原 JPG 的 asset.log_id）
+        # 批量查 JPG 关联的 log_id（path_key 索引一次查询，消除 N+1）
         stem_to_log_id = {}
+        jpg_paths = [
+            item.get("jpg")
+            for item in result.get("details", [])
+            if item.get("status") == "success" and item.get("jpg")
+        ]
+        try:
+            log_id_map = (
+                self.db_service.get_asset_log_ids_by_paths(jpg_paths)
+                if jpg_paths
+                else {}
+            )
+        except Exception as e:
+            logger.debug(f"批量查 JPG log_id 失败: {e}")
+            log_id_map = {}
         for item in result.get("details", []):
             if item.get("status") != "success":
                 continue
@@ -540,10 +552,11 @@ class RawExtractionView(RefreshOnShowView):
             if not jpg_path:
                 continue
             try:
-                # 通过公开方法查 JPG 关联的 log_id（不再穿透到 _get_conn 私有方法）
                 from pathlib import Path as _P
 
-                log_id = self.db_service.get_asset_log_id_by_path(jpg_path)
+                from DITWorkstation.Utils import path_key
+
+                log_id = log_id_map.get(path_key(jpg_path))
                 stem_to_log_id[normalize_name_key(_P(jpg_path).stem)] = log_id
             except Exception as e:
                 logger.debug(f"查 JPG log_id 失败 {jpg_path}: {e}")

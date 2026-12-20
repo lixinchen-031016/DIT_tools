@@ -54,6 +54,22 @@ if not exist "%MEDIAINFO_DLL%" (
     exit /b 1
 )
 echo MediaInfo.dll: %MEDIAINFO_DLL%
+where ffmpeg >nul 2>&1
+if errorlevel 1 (
+    echo 错误：未找到 ffmpeg/ffprobe。正式构建要求视频抽帧依赖完整。
+    echo       请安装 ffmpeg 并确保 ffmpeg.exe 与 ffprobe.exe 在 PATH 中。
+    exit /b 1
+)
+where ffprobe >nul 2>&1
+if errorlevel 1 (
+    echo 错误：未找到 ffprobe。正式构建要求视频抽帧依赖完整。
+    exit /b 1
+)
+%PYTHON% build\verify_bundle_dependencies.py --tools-only
+if errorlevel 1 (
+    echo 错误：ffmpeg/ffprobe 依赖检查失败
+    exit /b 1
+)
 
 echo === [2/5] 创建/复用 venv ===
 if exist ".venv" if not exist ".venv\Scripts\python.exe" (
@@ -94,6 +110,12 @@ if exist build\DITWorkstation rmdir /s /q build\DITWorkstation
 pyinstaller build\DITWorkstation.spec --noconfirm --clean
 if errorlevel 1 (
     echo 错误：打包失败
+    exit /b 1
+)
+REM 打包冒烟检查：验证关键依赖与外部工具可用
+dist\DITWorkstation.exe --dependency-check
+if errorlevel 1 (
+    echo 错误：打包产物依赖冒烟检查失败
     exit /b 1
 )
 

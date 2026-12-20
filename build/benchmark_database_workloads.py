@@ -44,9 +44,12 @@ from DITWorkstation.Services.media_import_service import (
     MediaImportService,
 )
 from DITWorkstation.Services.report_service import ReportService
+from DITWorkstation.Services.transfer_coordinator import DEVICE_QUOTAS
+from DITWorkstation.Utils.scanner import iter_scan_file_stats
 
 T = TypeVar("T")
 DEFAULT_COUNTS = (10_000, 50_000, 100_000)
+DEFAULT_SCAN_COUNTS = (100_000, 300_000)
 SEED_BATCH_SIZE = 5_000
 PAGE_SIZE = 500
 
@@ -118,7 +121,7 @@ def _make_assets(project_id: str, start: int, count: int) -> list[MediaAsset]:
                 camera_model=f"CAM-{chr(65 + index % 3)}",
                 rating=index % 4,
                 tags="benchmark,day" if index % 2 else "benchmark,night",
-                notes=f"synthetic benchmark asset {index}",
+                notes=f"synthetic 合成素材 benchmark asset {index}",
             )
         )
     return assets
@@ -328,6 +331,18 @@ def _run_one(
         measurements.append(measurement)
         del deep_page
 
+        chinese_page, measurement = _measure(
+            "search_chinese_trigram",
+            lambda: (
+                db.search_assets(
+                    project_id=project_id, keyword="合成素材", limit=PAGE_SIZE
+                ),
+                PAGE_SIZE,
+            ),
+        )
+        measurements.append(measurement)
+        del chinese_page
+
         csv_path = run_dir / "assets.csv"
         _csv, measurement = _measure(
             "csv_export_streaming",
@@ -362,6 +377,10 @@ def _run_one(
                 "pid": os.getpid(),
             },
             "measurements": [asdict(metric) for metric in measurements],
+            "baselines": {
+                "device_queue": DEVICE_QUOTAS.stats(),
+                "page_size": PAGE_SIZE,
+            },
         }
         json_path = output_dir / f"benchmark-{asset_count}.json"
         markdown_path = output_dir / f"benchmark-{asset_count}.md"
@@ -374,6 +393,97 @@ def _run_one(
     finally:
         db.close_all()
         if not keep_database:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _run_scan_benchmark(count: int, output_dir: Path, keep: bool) -> dict:
+    """10 万~30 万文件扫描流式批处理基准，并记录批回调/队列深度基线。"""
+    run_dir = Path(
+        tempfile.mkdtemp(prefix=f"dit-scan-benchmark-{count}-", dir=output_dir)
+    )
+    media_root = run_dir / "library"
+    try:
+
+        def create_fixture():
+            created_dirs: set[Path] = set()
+            for index in range(count):
+                directory = (
+                    media_root / f"CARD_{index % 16:02d}" / f"DAY_{index % 30:02d}"
+                )
+                if directory not in created_dirs:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    created_dirs.add(directory)
+                (directory / f"CAM_{index:08d}.jpg").write_bytes(b"x")
+            return None, count
+
+        _created, fixture_measurement = _measure("create_scan_fixture", create_fixture)
+        batch_count = 0
+        callback_latencies: list[float] = []
+
+        def on_batch(batch):
+            nonlocal batch_count
+            batch_count += 1
+            started = time.perf_counter()
+            # 模拟 UI 侧追加一批记录的最小开销（仅切片/计数，不启动 Qt）
+            _rows = [(str(path), st.st_size, st.st_mtime) for path, st in batch]
+            callback_latencies.append((time.perf_counter() - started) * 1_000)
+
+        def scan_workload():
+            total = 0
+            for _path, _stat in iter_scan_file_stats(
+                media_root,
+                {".jpg"},
+                batch_size=500,
+                batch_callback=on_batch,
+            ):
+                total += 1
+            return total, total
+
+        scanned, scan_measurement = _measure("scan_stream_batches", scan_workload)
+        result = {
+            "generated_at": datetime.now().astimezone().isoformat(),
+            "scan_count": count,
+            "environment": {
+                "python": sys.version.split()[0],
+                "platform": platform.platform(),
+                "pid": os.getpid(),
+            },
+            "fixture": asdict(fixture_measurement),
+            "measurements": [asdict(scan_measurement)],
+            "baselines": {
+                "scanned_files": scanned,
+                "batch_count": batch_count,
+                "batch_callback_max_ms": round(max(callback_latencies, default=0.0), 3),
+                "batch_callback_avg_ms": round(
+                    sum(callback_latencies) / max(1, len(callback_latencies)), 3
+                ),
+                "device_queue": DEVICE_QUOTAS.stats(),
+            },
+        }
+        json_path = output_dir / f"scan-benchmark-{count}.json"
+        json_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        md_path = output_dir / f"scan-benchmark-{count}.md"
+        md_path.write_text(
+            "\n".join(
+                [
+                    "# DIT Workstation Scan Benchmark",
+                    "",
+                    f"- Files: {count}",
+                    f"- Scan time (ms): {scan_measurement.elapsed_ms:.2f}",
+                    f"- Throughput (files/s): {count / max(0.001, scan_measurement.elapsed_ms / 1000):.0f}",
+                    f"- Batch callback max (ms): {result['baselines']['batch_callback_max_ms']}",
+                    f"- Device queue: {result['baselines']['device_queue']}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        print(f"{count:>7,} files scan: {json_path}")
+        return result
+    finally:
+        if not keep:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -417,11 +527,31 @@ def main() -> int:
         action="store_true",
         help="also benchmark nested file creation, import, integrity verification, archive and cancellation",
     )
+    parser.add_argument(
+        "--scan-workloads",
+        action="store_true",
+        help="also benchmark lightweight streaming scan for 100k/300k files (queue/UI latency baseline)",
+    )
+    parser.add_argument(
+        "--scan-counts",
+        type=_parse_counts,
+        default=DEFAULT_SCAN_COUNTS,
+        help="comma-separated file counts for --scan-workloads (default: 100000,300000)",
+    )
+    parser.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="only run scan workloads (skip database workloads)",
+    )
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     tracemalloc.start()
-    for count in args.assets:
-        _run_one(count, args.output_dir, args.keep_database, args.file_workloads)
+    if not args.scan_only:
+        for count in args.assets:
+            _run_one(count, args.output_dir, args.keep_database, args.file_workloads)
+    if args.scan_workloads or args.scan_only:
+        for count in args.scan_counts:
+            _run_scan_benchmark(count, args.output_dir, args.keep_database)
     return 0
 
 

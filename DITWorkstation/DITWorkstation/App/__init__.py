@@ -130,7 +130,14 @@ def _resolve_report_dir() -> Path:
 
 
 def _resolve_log_dir() -> Path:
-    """解析日志输出目录（开发态与冻结态一致，均在用户主目录下）"""
+    """解析日志输出目录。
+
+    macOS 使用系统标准用户日志目录（~/Library/Logs/DITWorkstation），
+    避免与隐藏配置目录混放，便于 Console.app 查看及排除备份/Spotlight。
+    其它平台保持 ~/.dit_workstation/logs。
+    """
+    if platform.system() == "Darwin":
+        return Path.home() / "Library" / "Logs" / "DITWorkstation"
     return Path.home() / ".dit_workstation" / "logs"
 
 
@@ -321,6 +328,21 @@ class AppConfig:
     import_default_compute_checksum: bool = True
     import_default_read_metadata: bool = True
     max_import_workers: int = 4  # 导入时并行处理（元数据/校验和读取）的线程数
+    # 导入持久化档位：fast（不 fsync）/ standard（按批/周期刷盘）/ strict（逐文件 fsync）
+    import_persistence_mode: str = "standard"
+    # 元数据读取模式：fast（仅文件信息）/ standard（同步含超时）/ full（同步+超时队列回填）
+    import_metadata_mode: str = "standard"
+    metadata_read_timeout_seconds: float = 5.0
+    # 导入列表分页（大目录扫描后只渲染当前页）
+    import_page_size: int = 5000
+    # 扫描/复制流式批处理大小
+    scan_batch_size: int = 500
+    # 缩略图视频抽帧并发上限
+    thumbnail_video_workers: int = 2
+    # 备份 manifest / 数据库校验缓存批量写入大小
+    checksum_cache_flush_batch: int = 500
+    # 文件管理器精确选中大目录保护阈值
+    file_manager_large_dir_threshold: int = 50_000
 
     @property
     def db_path(self) -> Path:
@@ -388,6 +410,18 @@ class AppConfig:
             self.log_dir = self._writable_dir_or_fallback(
                 Path.home() / ".ditworkstation" / "logs"
             )
+        # 应用自有日志/缩略图缓存目录：macOS 下排除 Spotlight 与 Time Machine
+        try:
+            thumb_dir = self.effective_thumbnail_dir
+            thumb_dir.mkdir(parents=True, exist_ok=True)
+        except (PermissionError, OSError):
+            thumb_dir = None
+        if platform.system() == "Darwin":
+            from DITWorkstation.Utils.common import apply_macos_storage_exclusions
+
+            apply_macos_storage_exclusions(self.log_dir)
+            if thumb_dir is not None:
+                apply_macos_storage_exclusions(thumb_dir)
 
 
 # 全局配置实例

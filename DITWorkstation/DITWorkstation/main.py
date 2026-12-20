@@ -130,12 +130,74 @@ def _create_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
+def _dependency_check() -> int:
+    """打包冒烟检查：验证关键依赖与外部工具可用，不启动 GUI。"""
+    import json
+    import platform
+    import shutil
+
+    report = {
+        "platform": platform.system(),
+        "arch": platform.machine(),
+        "python": platform.python_version(),
+        "modules": {},
+        "tools": {},
+    }
+    ok = True
+    for module_name in (
+        "PySide6.QtCore",
+        "PySide6.QtWidgets",
+        "exifread",
+        "PIL",
+        "xxhash",
+        "rawpy",
+        "av",
+        "pymediainfo",
+    ):
+        try:
+            __import__(module_name)
+            report["modules"][module_name] = True
+        except Exception as exc:
+            report["modules"][module_name] = f"ERROR: {exc}"
+            if module_name not in ("pymediainfo", "av", "rawpy"):
+                ok = False
+    for tool in ("ffmpeg", "ffprobe", "mediainfo"):
+        path = shutil.which(tool)
+        report["tools"][tool] = path or ""
+        if path is None:
+            report["tools"][f"{tool}_error"] = "not found in PATH"
+            if tool in ("ffmpeg", "ffprobe"):
+                ok = False
+    try:
+        from DITWorkstation.Services.thumbnail_service import ThumbnailService
+
+        service = ThumbnailService.__new__(ThumbnailService)
+        service._ffmpeg_path = shutil.which("ffmpeg")
+        service._ffprobe_path = shutil.which("ffprobe")
+        service._ffmpeg_available = service._ffmpeg_path is not None
+        report["tools"]["diagnostics"] = service.diagnose_tools()
+    except Exception as exc:
+        report["tools"]["diagnostics_error"] = str(exc)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
 def main():
     """应用主入口"""
     # 打包态 macOS：补齐 Homebrew PATH，确保 ffmpeg 等外部工具可被发现。
     ensure_macos_packaged_path()
+    if "--dependency-check" in sys.argv:
+        sys.exit(_dependency_check())
     # 确保必要目录存在
     config.ensure_dirs()
+    try:
+        from DITWorkstation.Utils import get_thumbnail_service
+
+        get_thumbnail_service().diagnose_tools()
+    except Exception as exc:
+        from DITWorkstation.Utils import logger
+
+        logger.debug(f"外部工具启动诊断失败: {exc}")
 
     # 设置已在模块导入阶段应用；保留首次读取时的损坏恢复提示。
     recovered_settings_path = _settings_recovery_path

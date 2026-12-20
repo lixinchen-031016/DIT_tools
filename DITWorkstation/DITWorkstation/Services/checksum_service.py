@@ -5,9 +5,11 @@ import os
 import queue
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 import xxhash
@@ -51,6 +53,114 @@ class ChecksumService:
             or self._persistent_cache_size <= 0
         ):
             raise ValueError("persistent_cache_size 必须是正整数")
+        self._pending_persistent: dict[tuple, tuple] = {}
+        self._pending_persistent_lock = threading.Lock()
+        self._defer_persist_depth = 0
+        self._defer_persist_lock = threading.Lock()
+        self._flush_batch_size = max(1, int(config.checksum_cache_flush_batch))
+        self._flush_stop = threading.Event()
+        self._flush_thread: threading.Thread | None = None
+        self._standard_fsync_lock = threading.Lock()
+        self._last_standard_fsync = 0.0
+
+    # ===== 持久化缓存批量后台写入 =====
+
+    @contextmanager
+    def defer_persistent_cache(self):
+        """在批量操作期间暂存缓存写入，由后台线程按批刷盘。"""
+        with self._defer_persist_lock:
+            self._defer_persist_depth += 1
+        try:
+            yield
+        finally:
+            with self._defer_persist_lock:
+                self._defer_persist_depth = max(0, self._defer_persist_depth - 1)
+
+    def _is_persisting_deferred(self) -> bool:
+        with self._defer_persist_lock:
+            return self._defer_persist_depth > 0
+
+    def _ensure_flush_thread(self) -> None:
+        if self._flush_thread is not None and self._flush_thread.is_alive():
+            return
+        self._flush_stop.clear()
+        self._flush_thread = threading.Thread(
+            target=self._flush_loop, name="dit-checksum-cache-writer", daemon=True
+        )
+        self._flush_thread.start()
+
+    def _flush_loop(self) -> None:
+        while not self._flush_stop.wait(0.5):
+            if self._pending_persistent:
+                self.flush_pending_persistent_cache()
+
+    def flush_pending_persistent_cache(self) -> int:
+        """把暂存的持久化缓存写入批量刷到数据库，返回写入条数。"""
+        if self._db_service is None:
+            with self._pending_persistent_lock:
+                self._pending_persistent.clear()
+            return 0
+        with self._pending_persistent_lock:
+            if not self._pending_persistent:
+                return 0
+            entries = list(self._pending_persistent.values())
+            self._pending_persistent.clear()
+        try:
+            put_many = getattr(self._db_service, "put_checksum_cache_many", None)
+            if callable(put_many):
+                from typing import cast
+
+                typed_put_many = cast(Callable[..., int], put_many)
+                return int(typed_put_many(entries, limit=self._persistent_cache_size))
+            for path, size, mtime_ns, algorithm, hash_value in entries:
+                self._db_service.put_checksum_cache(
+                    path,
+                    size,
+                    mtime_ns,
+                    algorithm,
+                    hash_value,
+                    limit=self._persistent_cache_size,
+                )
+            return len(entries)
+        except Exception as exc:
+            logger.debug(f"批量写入持久化校验和缓存失败: {exc}")
+            return 0
+
+    def close(self) -> None:
+        """停止后台写线程并刷盘（测试/退出时调用）。"""
+        self._flush_stop.set()
+        thread = self._flush_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=1)
+        self._flush_thread = None
+        self.flush_pending_persistent_cache()
+
+    @staticmethod
+    def _normalize_persistence_mode(
+        persistence_mode: str | None, fsync: bool = True
+    ) -> str:
+        if persistence_mode in ("fast", "standard", "strict"):
+            return persistence_mode
+        if persistence_mode is not None:
+            raise ValueError(f"不支持的持久化档位: {persistence_mode}")
+        return "strict" if fsync else "fast"
+
+    def _should_fsync_now(self, persistence_mode: str) -> bool:
+        if persistence_mode == "fast":
+            return False
+        if persistence_mode == "strict":
+            return True
+        # standard：周期刷盘，避免逐文件 fsync 拖慢 TB 级拷贝
+        now = time.monotonic()
+        with self._standard_fsync_lock:
+            if now - self._last_standard_fsync >= 2.0:
+                self._last_standard_fsync = now
+                return True
+        return False
 
     @staticmethod
     def _cache_key(
@@ -83,7 +193,9 @@ class ChecksumService:
             mtime_ns=mtime_ns,
         )
 
-    def _remember(self, checksum: FileChecksum) -> None:
+    def _remember(
+        self, checksum: FileChecksum, *, defer_persist: bool | None = None
+    ) -> None:
         key = self._cache_key(
             checksum.file_path,
             checksum.file_size,
@@ -96,6 +208,29 @@ class ChecksumService:
             while len(self._cache) > self._max_cache_size:
                 self._cache.popitem(last=False)
         if self._db_service is not None:
+            should_defer = (
+                self._is_persisting_deferred()
+                if defer_persist is None
+                else defer_persist
+            )
+            if should_defer:
+                entry_key = (
+                    checksum.file_path,
+                    checksum.file_size,
+                    checksum.mtime_ns,
+                    checksum.algorithm.value,
+                )
+                with self._pending_persistent_lock:
+                    self._pending_persistent[entry_key] = (
+                        *entry_key,
+                        checksum.hash_value,
+                    )
+                    pending_count = len(self._pending_persistent)
+                if pending_count >= self._flush_batch_size:
+                    self.flush_pending_persistent_cache()
+                else:
+                    self._ensure_flush_thread()
+                return
             try:
                 self._db_service.put_checksum_cache(
                     checksum.file_path,
@@ -296,10 +431,19 @@ class ChecksumService:
         algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
         progress_callback: Callable[[float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        persistence_mode: str | None = None,
+        remember: bool = True,
     ) -> FileChecksum:
+        mode = self._normalize_persistence_mode(persistence_mode)
         with DEVICE_QUOTAS.acquire([src_path, dest_path], cancel_check=cancel_check):
             return self._copy_file_with_checksum_unlocked(
-                src_path, dest_path, algorithm, progress_callback, cancel_check
+                src_path,
+                dest_path,
+                algorithm,
+                progress_callback,
+                cancel_check,
+                mode,
+                remember,
             )
 
     def _copy_file_with_checksum_unlocked(
@@ -309,6 +453,8 @@ class ChecksumService:
         algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
         progress_callback: Callable[[float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        persistence_mode: str = "strict",
+        remember: bool = True,
     ) -> FileChecksum:
         """边拷贝边计算源文件校验和（单次读盘）。
 
@@ -351,7 +497,8 @@ class ChecksumService:
                 if progress_callback and file_size > 0:
                     progress_callback(bytes_read / file_size)
             fdst.flush()
-            os.fsync(fdst.fileno())
+            if self._should_fsync_now(persistence_mode):
+                os.fsync(fdst.fileno())
 
         checksum = FileChecksum(
             file_path=str(src),
@@ -360,7 +507,8 @@ class ChecksumService:
             file_size=file_size,
             mtime_ns=stat.st_mtime_ns,
         )
-        self._remember(checksum)
+        if remember:
+            self._remember(checksum)
         return checksum
 
     def copy_file_with_checksum_to_targets(
@@ -372,7 +520,10 @@ class ChecksumService:
         cancel_check: Callable[[], bool] | None = None,
         queue_depth: int = 4,
         fsync: bool = True,
+        persistence_mode: str | None = None,
+        remember: bool = True,
     ) -> tuple[FileChecksum, dict[str, str | None]]:
+        mode = self._normalize_persistence_mode(persistence_mode, fsync)
         with DEVICE_QUOTAS.acquire(
             [src_path, *destinations], cancel_check=cancel_check
         ):
@@ -383,7 +534,8 @@ class ChecksumService:
                 progress_callback,
                 cancel_check,
                 queue_depth,
-                fsync,
+                mode,
+                remember,
             )
 
     def _copy_file_with_checksum_to_targets_unlocked(
@@ -394,7 +546,8 @@ class ChecksumService:
         progress_callback: Callable[[str, float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         queue_depth: int = 4,
-        fsync: bool = True,
+        persistence_mode: str = "strict",
+        remember: bool = True,
     ) -> tuple[FileChecksum, dict[str, str | None]]:
         """从源文件读取一次并向有界目标队列分发相同数据块。"""
         source = Path(src_path)
@@ -435,7 +588,7 @@ class ChecksumService:
                             failed = True
                     if not failed:
                         output.flush()
-                        if fsync:
+                        if self._should_fsync_now(persistence_mode):
                             os.fsync(output.fileno())
             except OSError as exc:
                 with error_lock:
@@ -515,7 +668,8 @@ class ChecksumService:
             file_size=bytes_read,
             mtime_ns=before.st_mtime_ns,
         )
-        self._remember(checksum)
+        if remember:
+            self._remember(checksum)
         return checksum, errors
 
     def verify_file(

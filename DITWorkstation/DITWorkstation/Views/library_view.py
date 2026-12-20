@@ -126,7 +126,9 @@ _COL_STATUS = 9
 
 def _missing_ids_for_page(records):
     """Check only the visible page so a search never stats the whole project."""
-    return [asset_id for asset_id, path in records if not path or not Path(path).exists()]
+    return [
+        asset_id for asset_id, path in records if not path or not Path(path).exists()
+    ]
 
 
 class _BatchExifWorker(QThread):

@@ -40,6 +40,13 @@ if ! command -v mediainfo >/dev/null 2>&1; then
     echo "      请运行：brew install mediainfo"
     exit 1
 fi
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo "错误：未安装 ffmpeg/ffprobe。正式构建要求视频抽帧依赖完整。"
+    echo "      请运行：brew install ffmpeg"
+    exit 1
+fi
+# 依赖版本与架构检查（ffmpeg/ffprobe 架构必须与构建主机一致）
+"$PYTHON" build/verify_bundle_dependencies.py --tools-only
 
 echo "=== [2/6] 创建/复用 venv ==="
 if [[ -e ".venv" && ! -x ".venv/bin/python" ]]; then
@@ -74,7 +81,14 @@ pyinstaller build/DITWorkstation.spec --noconfirm --clean
 # 只保留 .app 与 .dmg 作为分发产物
 rm -rf dist/DITWorkstation
 
-echo "=== [6/6] 生成 DMG（可选） ==="
+echo "=== [6/6] 打包产物依赖/架构/冒烟检查 + 生成 DMG（可选） ==="
+if [[ -d "dist/DITWorkstation.app" ]]; then
+    python build/verify_bundle_dependencies.py --app dist/DITWorkstation.app
+    # 干净环境冒烟：不依赖当前 shell PATH 中的 Homebrew
+    env -i HOME="$HOME" PATH="/usr/bin:/bin" \
+        dist/DITWorkstation.app/Contents/MacOS/DITWorkstation --dependency-check >/dev/null
+    echo "冒烟检查通过：打包产物依赖完整、架构一致、无 Homebrew 绝对路径"
+fi
 if command -v hdiutil >/dev/null 2>&1 && [[ -d "dist/DITWorkstation.app" ]]; then
     if hdiutil create -volname "DIT工作站" -srcfolder "dist/DITWorkstation.app" \
         -ov -format UDZO "dist/DITWorkstation.dmg" >/dev/null; then

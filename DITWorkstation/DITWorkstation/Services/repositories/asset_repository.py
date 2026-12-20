@@ -1,16 +1,11 @@
 """Read-side media asset persistence operations."""
 
-import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from DITWorkstation.Models import MediaAsset, OperationResult, OperationStatus
 from DITWorkstation.Utils import logger, normalize_path, path_key
-
-#: Windows 路径不区分大小写；SQLite 默认区分，需要显式 NOCASE 匹配。
-_PATH_EQ = "file_path COLLATE NOCASE = ?" if os.name == "nt" else "file_path = ?"
-_PATH_COL = "file_path COLLATE NOCASE" if os.name == "nt" else "file_path"
 
 from .base_repository import BaseRepository
 from .field_registry import MEDIA_ASSET_FIELDS, build_update_clause
@@ -20,12 +15,12 @@ class AssetRepository(BaseRepository):
     """Owns basic media-asset CRUD while recovery flows remain in the facade."""
 
     _INSERT_SQL = """INSERT INTO media_assets
-       (asset_id, project_id, file_path, file_name, file_size, file_type,
+       (asset_id, project_id, file_path, path_key, file_name, file_size, file_type,
         asset_type, checksum_algorithm, checksum_value, scene, shot, take, shot_id,
         date_imported, date_taken, camera_make, camera_model, backup_locations, log_id,
         is_working_copy, original_path, width, height, duration_seconds,
         lens_model, focal_length, video_metadata, rating, tags, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 
     @staticmethod
     def _asset_values(asset: MediaAsset) -> tuple:
@@ -33,6 +28,7 @@ class AssetRepository(BaseRepository):
             asset.asset_id,
             asset.project_id,
             asset.file_path,
+            path_key(asset.file_path),
             asset.file_name,
             asset.file_size,
             asset.file_type,
@@ -132,16 +128,20 @@ class AssetRepository(BaseRepository):
                         "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?, ?)",
                         tag_rows,
                     )
-                for asset in assets:
-                    self._database._sync_asset_fts(
-                        conn,
-                        asset.asset_id,
-                        file_name=asset.file_name,
-                        scene=asset.scene,
-                        shot=asset.shot,
-                        notes=asset.notes,
-                        tags=asset.tags,
-                    )
+                self._database._sync_assets_fts_batch(
+                    conn,
+                    [
+                        (
+                            asset.asset_id,
+                            asset.file_name,
+                            asset.scene,
+                            asset.shot,
+                            asset.notes,
+                            asset.tags,
+                        )
+                        for asset in assets
+                    ],
+                )
                 logger.info(f"批量添加素材资产: {len(assets)} 个")
                 return len(assets)
         except Exception:
@@ -151,9 +151,18 @@ class AssetRepository(BaseRepository):
     def update_metadata_batch(self, updates: list[dict]) -> int:
         """Apply metadata refreshes in one transaction per bounded batch."""
         allowed = {
-            "camera_make", "camera_model", "lens_model", "iso", "aperture",
-            "shutter_speed", "focal_length", "width", "height", "date_taken",
-            "duration_seconds", "video_metadata",
+            "camera_make",
+            "camera_model",
+            "lens_model",
+            "iso",
+            "aperture",
+            "shutter_speed",
+            "focal_length",
+            "width",
+            "height",
+            "date_taken",
+            "duration_seconds",
+            "video_metadata",
         }
         groups: dict[tuple[str, ...], list[tuple]] = {}
         for item in updates:
@@ -176,6 +185,8 @@ class AssetRepository(BaseRepository):
         return affected
 
     def update_result(self, asset_id: str, **kwargs) -> OperationResult:
+        if isinstance(kwargs.get("file_path"), str):
+            kwargs.setdefault("path_key", path_key(kwargs["file_path"]))
         sql, params = build_update_clause(
             MEDIA_ASSET_FIELDS,
             "media_assets",
@@ -387,8 +398,9 @@ class AssetRepository(BaseRepository):
                             f"素材不存在或不属于项目: {asset_id}",
                         )
                     conflict = conn.execute(
-                        f"SELECT asset_id FROM media_assets WHERE project_id = ? AND {_PATH_EQ} AND asset_id != ?",
-                        (project_id, new_path, asset_id),
+                        "SELECT asset_id FROM media_assets WHERE project_id = ? "
+                        "AND path_key = ? AND asset_id != ?",
+                        (project_id, path_key(new_path), asset_id),
                     ).fetchone()
                     if conflict is not None:
                         return OperationResult(
@@ -396,8 +408,8 @@ class AssetRepository(BaseRepository):
                         )
                 for asset_id, new_path, name, size in updates:
                     conn.execute(
-                        "UPDATE media_assets SET file_path = ?, file_name = ?, file_size = ? WHERE asset_id = ?",
-                        (new_path, name, size, asset_id),
+                        "UPDATE media_assets SET file_path = ?, path_key = ?, file_name = ?, file_size = ? WHERE asset_id = ?",
+                        (new_path, path_key(new_path), name, size, asset_id),
                     )
                     self._database._refresh_asset_fts(conn, asset_id)
                     self._database._record_operation_in_transaction(
@@ -529,55 +541,52 @@ class AssetRepository(BaseRepository):
     def exists_by_path(self, project_id: str, file_path: str) -> bool:
         with self._connection() as conn:
             row = conn.execute(
-                f"SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND {_PATH_EQ}",
+                "SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND path_key = ?",
                 (project_id, path_key(file_path)),
             ).fetchone()
-            if row[0] > 0:
-                return True
-            if os.name != "nt":
-                rows = conn.execute(
-                    "SELECT file_path FROM media_assets WHERE project_id = ?",
-                    (project_id,),
-                ).fetchall()
-                return any(path_key(item["file_path"]) == path_key(file_path) for item in rows)
-            return False
+        return row[0] > 0
 
     def existing_paths(self, project_id: str, file_paths: list[str]) -> set[str]:
         if not file_paths:
             return set()
-        keys = {path_key(file_path) for file_path in file_paths}
+        keys = list(dict.fromkeys(path_key(file_path) for file_path in file_paths))
         existing: set[str] = set()
         with self._connection() as conn:
-            # SQLite NOCASE 只折叠 ASCII，不能匹配 macOS 文件系统上的 Unicode
-            # 大小写与 NFC/NFD 等价路径。按项目一次读取路径，Python 侧统一归一。
-            rows = conn.execute(
-                "SELECT file_path FROM media_assets WHERE project_id = ?",
-                (project_id,),
-            ).fetchall()
-        existing.update(
-            row["file_path"] for row in rows if path_key(row["file_path"]) in keys
-        )
+            for chunk in self._chunks(keys):
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT file_path FROM media_assets WHERE project_id = ? "
+                    f"AND path_key IN ({placeholders})",
+                    (project_id, *chunk),
+                ).fetchall()
+                existing.update(row["file_path"] for row in rows)
         return existing
 
     def log_id_by_path(self, file_path: str) -> str | None:
         with self._connection() as conn:
             row = conn.execute(
-                f"SELECT log_id FROM media_assets WHERE {_PATH_EQ}",
+                "SELECT log_id FROM media_assets WHERE path_key = ?",
                 (path_key(file_path),),
             ).fetchone()
-            if row is None and os.name != "nt":
-                key = path_key(file_path)
-                row = next(
-                    (
-                        candidate
-                        for candidate in conn.execute(
-                            "SELECT file_path, log_id FROM media_assets"
-                        )
-                        if path_key(candidate["file_path"]) == key
-                    ),
-                    None,
-                )
         return row["log_id"] if row else None
+
+    def log_ids_by_paths(self, file_paths: list[str]) -> dict[str, str | None]:
+        """批量按路径查询 log_id，消除 RAW 提取自动入库时的 N+1 查询。"""
+        keys = list(dict.fromkeys(path_key(path) for path in file_paths))
+        mapping: dict[str, str | None] = {}
+        if not keys:
+            return mapping
+        with self._connection() as conn:
+            for chunk in self._chunks(keys):
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT path_key, log_id FROM media_assets "
+                    f"WHERE path_key IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    mapping.setdefault(row["path_key"], row["log_id"])
+        return mapping
 
     def exists_by_checksum(self, project_id: str, checksum_value: str) -> bool:
         if not checksum_value:
@@ -622,13 +631,13 @@ class AssetRepository(BaseRepository):
             with self._transaction() as conn:
                 if new_name:
                     conn.execute(
-                        "UPDATE media_assets SET file_path = ?, file_name = ? WHERE asset_id = ?",
-                        (new_path, new_name, asset_id),
+                        "UPDATE media_assets SET file_path = ?, path_key = ?, file_name = ? WHERE asset_id = ?",
+                        (new_path, path_key(new_path), new_name, asset_id),
                     )
                 else:
                     conn.execute(
-                        "UPDATE media_assets SET file_path = ? WHERE asset_id = ?",
-                        (new_path, asset_id),
+                        "UPDATE media_assets SET file_path = ?, path_key = ? WHERE asset_id = ?",
+                        (new_path, path_key(new_path), asset_id),
                     )
                 self._database._refresh_asset_fts(conn, asset_id)
                 logger.info(f"更新素材路径: {asset_id}")
@@ -647,32 +656,22 @@ class AssetRepository(BaseRepository):
         try:
             with self._transaction() as conn:
                 row = conn.execute(
-                    f"SELECT asset_id FROM media_assets WHERE {_PATH_EQ}",
+                    "SELECT asset_id FROM media_assets WHERE path_key = ?",
                     (path_key(old_key),),
                 ).fetchone()
-                if row is None and os.name != "nt":
-                    key = path_key(old_key)
-                    row = next(
-                        (
-                            candidate
-                            for candidate in conn.execute(
-                                "SELECT asset_id, file_path FROM media_assets"
-                            )
-                            if path_key(candidate["file_path"]) == key
-                        ),
-                        None,
-                    )
                 if not row:
                     return False
+                new_path_value = normalize_path(new_path)
+                new_path_key = path_key(new_path_value)
                 if new_name:
                     conn.execute(
-                        "UPDATE media_assets SET file_path = ?, file_name = ? WHERE asset_id = ?",
-                        (new_key, new_name, row["asset_id"]),
+                        "UPDATE media_assets SET file_path = ?, path_key = ?, file_name = ? WHERE asset_id = ?",
+                        (new_path_value, new_path_key, new_name, row["asset_id"]),
                     )
                 else:
                     conn.execute(
-                        "UPDATE media_assets SET file_path = ? WHERE asset_id = ?",
-                        (new_key, row["asset_id"]),
+                        "UPDATE media_assets SET file_path = ?, path_key = ? WHERE asset_id = ?",
+                        (new_path_value, new_path_key, row["asset_id"]),
                     )
                 self._database._refresh_asset_fts(conn, row["asset_id"])
                 logger.info(f"按旧路径同步重命名: {old_key} -> {new_key}")
@@ -860,17 +859,18 @@ class AssetRepository(BaseRepository):
             keys = list(dict.fromkeys(path_key(path) for path in file_paths))
             with self._transaction() as conn:
                 rows_by_path = {}
-                query = "SELECT asset_id, file_path, backup_locations FROM media_assets"
-                params = ()
-                if project_id:
-                    query += " WHERE project_id = ?"
-                    params = (project_id,)
-                rows = conn.execute(query, params).fetchall()
-                key_set = set(keys)
-                for row in rows:
-                    key = path_key(row["file_path"])
-                    if key in key_set:
-                        rows_by_path.setdefault(key, row)
+                for chunk in self._chunks(keys):
+                    placeholders = ", ".join("?" for _ in chunk)
+                    query = (
+                        "SELECT asset_id, path_key, backup_locations FROM media_assets "
+                        f"WHERE path_key IN ({placeholders})"
+                    )
+                    params: tuple = tuple(chunk)
+                    if project_id:
+                        query += " AND project_id = ?"
+                        params = (*params, project_id)
+                    for row in conn.execute(query, params).fetchall():
+                        rows_by_path.setdefault(row["path_key"], row)
                 updated = 0
                 for path in keys:
                     row = rows_by_path.get(path)

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import platform
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt
@@ -132,6 +133,40 @@ class ErrorDialog(QDialog):
         """)
         copy_btn.clicked.connect(self._copy_details)
         btn_row.addWidget(copy_btn)
+
+        # macOS TCC 权限错误引导：直接打开系统隐私设置页面
+        permission_text = f"{title} {description} {details}".lower()
+        is_permission_error = any(
+            token in permission_text
+            for token in (
+                "operation not permitted",
+                "permission denied",
+                "tcc",
+                "full disk access",
+                "完全磁盘访问",
+                "权限",
+            )
+        )
+        if platform.system() == "Darwin" and is_permission_error:
+            privacy_btn = QPushButton("打开隐私与安全性设置")
+            privacy_btn.setToolTip(
+                "在「隐私与安全性 → 文件与文件夹 / 完全磁盘访问」中授权 DIT 工作站后重试"
+            )
+            privacy_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {COLOR.BG_CARD};
+                    color: {COLOR.TEXT_PRIMARY};
+                    padding: 8px 16px;
+                    border: 1px solid {COLOR.BORDER};
+                    border-radius: {RADIUS.BUTTON}px;
+                    font-size: {FONT_SIZE.SM}px;
+                }}
+                QPushButton:hover {{ background-color: {COLOR.BG_APP}; }}
+            """)
+            from DITWorkstation.Utils.common import open_macos_privacy_settings
+
+            privacy_btn.clicked.connect(open_macos_privacy_settings)
+            btn_row.addWidget(privacy_btn)
 
         btn_row.addStretch()
 

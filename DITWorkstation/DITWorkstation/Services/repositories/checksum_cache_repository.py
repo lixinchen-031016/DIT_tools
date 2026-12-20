@@ -72,6 +72,42 @@ class ChecksumCacheRepository(BaseRepository):
             logger.debug("校验和缓存操作失败: %s", exc)
             return
 
+    def put_many(self, entries: list[tuple], limit: int) -> int:
+        """批量写入校验和缓存并定期裁剪（单事务 executemany）。"""
+        if not entries:
+            return 0
+        limit = max(1, int(limit))
+        now = now_local().isoformat()
+        with self._prune_lock:
+            self._writes_since_prune += len(entries)
+            should_prune = self._writes_since_prune >= _PRUNE_EVERY_WRITES
+            if should_prune:
+                self._writes_since_prune = 0
+        try:
+            with self._transaction() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO checksum_cache "
+                    "(file_path, file_size, mtime_ns, algorithm, hash_value, accessed_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (path, size, mtime_ns, algorithm, hash_value, now)
+                        for path, size, mtime_ns, algorithm, hash_value in entries
+                    ],
+                )
+                if should_prune:
+                    conn.execute(
+                        "DELETE FROM checksum_cache WHERE rowid IN ("
+                        "SELECT rowid FROM checksum_cache "
+                        "ORDER BY accessed_at ASC, rowid ASC "
+                        "LIMIT MAX(0, (SELECT COUNT(*) FROM checksum_cache) - ?)"
+                        ")",
+                        (limit,),
+                    )
+            return len(entries)
+        except Exception as exc:
+            logger.debug("批量校验和缓存写入失败: %s", exc)
+            return 0
+
     def clear(self) -> None:
         try:
             with self._transaction() as conn:

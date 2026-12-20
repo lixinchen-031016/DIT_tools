@@ -258,43 +258,71 @@ class BackupJobRepository(BaseRepository):
             return False
 
     @staticmethod
+    def _canonical_entry(value) -> str:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+
+    @staticmethod
+    def _iter_manifest_chunks(job, snapshots: list[dict], copy_rows: list[tuple]):
+        """流式生成 canonical manifest JSON，避免构造完整的 files/copies 中间列表。
+
+        输出与 ``json.dumps(document, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"))`` 完全逐字节一致，确保 commit_manifest 的哈希校验兼容。
+        """
+        algorithm = job.algorithm.value
+        yield '{"algorithm":'
+        yield BackupJobRepository._canonical_entry(algorithm)
+        yield ',"copies":['
+        for index, row in enumerate(copy_rows):
+            if index:
+                yield ","
+            yield BackupJobRepository._canonical_entry(
+                {
+                    "target_path": row[1],
+                    "relative_path": row[2],
+                    "state": row[3],
+                    "checksum": row[6],
+                    "destination_identity": {
+                        "device": row[9],
+                        "inode": row[10],
+                        "size": row[11],
+                        "mtime_ns": row[12],
+                        "ctime_ns": row[13],
+                    },
+                }
+            )
+        yield '],"files":['
+        for index, item in enumerate(snapshots):
+            if index:
+                yield ","
+            yield BackupJobRepository._canonical_entry(
+                {
+                    "relative_path": item.get("relative")
+                    or item.get("name")
+                    or item["path"],
+                    "source_path": item["path"],
+                    "size": int(item.get("size", 0)),
+                    "mtime_ns": int(item.get("mtime_ns", 0)),
+                    "source_identity": {
+                        "device": item.get("source_dev"),
+                        "inode": item.get("source_ino"),
+                        "ctime_ns": item.get("source_ctime_ns"),
+                    },
+                    "checksum": str(item.get("checksum", "")),
+                    "algorithm": algorithm,
+                }
+            )
+        yield '],"job_id":'
+        yield BackupJobRepository._canonical_entry(job.job_id)
+        yield ',"source_path":'
+        yield BackupJobRepository._canonical_entry(job.source_path)
+        yield ',"version":1}'
+
+    @staticmethod
     def _store_manifest(
         conn, job, snapshots: list[dict], copy_rows: list[tuple]
     ) -> None:
-        files = [
-            {
-                "relative_path": item.get("relative")
-                or item.get("name")
-                or item["path"],
-                "source_path": item["path"],
-                "size": int(item.get("size", 0)),
-                "mtime_ns": int(item.get("mtime_ns", 0)),
-                "source_identity": {
-                    "device": item.get("source_dev"),
-                    "inode": item.get("source_ino"),
-                    "ctime_ns": item.get("source_ctime_ns"),
-                },
-                "checksum": str(item.get("checksum", "")),
-                "algorithm": job.algorithm.value,
-            }
-            for item in snapshots
-        ]
-        copies = [
-            {
-                "target_path": row[1],
-                "relative_path": row[2],
-                "state": row[3],
-                "checksum": row[6],
-                "destination_identity": {
-                    "device": row[9],
-                    "inode": row[10],
-                    "size": row[11],
-                    "mtime_ns": row[12],
-                    "ctime_ns": row[13],
-                },
-            }
-            for row in copy_rows
-        ]
         strict_ready = (
             job.status.value == "completed"
             and bool(job.targets)
@@ -302,28 +330,25 @@ class BackupJobRepository(BaseRepository):
                 target.status.value == "completed" and target.verified
                 for target in job.targets
             )
-            and all(item["checksum"] for item in files)
-            and all(item["state"] == "committed" for item in copies)
+            and all(item.get("checksum") for item in snapshots)
+            and all(row[3] == "committed" for row in copy_rows)
             and all(
-                item["destination_identity"]["device"] is not None
-                and item["destination_identity"]["size"] is not None
-                and item["destination_identity"]["mtime_ns"] is not None
-                and item["destination_identity"]["ctime_ns"] is not None
-                for item in copies
+                row[9] is not None
+                and row[11] is not None
+                and row[12] is not None
+                and row[13] is not None
+                for row in copy_rows
             )
         )
-        document = {
-            "version": 1,
-            "job_id": job.job_id,
-            "source_path": job.source_path,
-            "algorithm": job.algorithm.value,
-            "files": files,
-            "copies": copies,
-        }
-        manifest_json = json.dumps(
-            document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        manifest_hash = hashlib.sha256(manifest_json.encode("utf-8")).hexdigest()
+        hasher = hashlib.sha256()
+        chunks: list[str] = []
+        for chunk in BackupJobRepository._iter_manifest_chunks(
+            job, snapshots, copy_rows
+        ):
+            hasher.update(chunk.encode("utf-8"))
+            chunks.append(chunk)
+        manifest_json = "".join(chunks)
+        manifest_hash = hasher.hexdigest()
         state = (
             "running"
             if job.status.value == "running"
@@ -482,6 +507,102 @@ class BackupJobRepository(BaseRepository):
             "committed_at": row["committed_at"],
             "document": document,
         }
+
+    def get_manifest_summary(self, job_id: str) -> dict | None:
+        """只读取清单元数据/计数，不反序列化完整 manifest_json。"""
+        with self._connection() as conn:
+            row = conn.execute(
+                """SELECT job_id, version, state, strict_ready, manifest_hash,
+                          committed_at, length(manifest_json) AS manifest_bytes
+                   FROM backup_job_manifests WHERE job_id = ?""",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            file_count = conn.execute(
+                "SELECT COUNT(*) FROM backup_job_files WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+            copy_count = conn.execute(
+                "SELECT COUNT(*) FROM backup_job_copies WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+        return {
+            "job_id": row["job_id"],
+            "version": row["version"],
+            "state": row["state"],
+            "strict_ready": bool(row["strict_ready"]),
+            "manifest_hash": row["manifest_hash"],
+            "committed_at": row["committed_at"],
+            "manifest_bytes": row["manifest_bytes"],
+            "file_count": file_count,
+            "copy_count": copy_count,
+        }
+
+    def get_manifest_page(
+        self, job_id: str, *, offset: int = 0, limit: int = 500
+    ) -> dict | None:
+        """按需分页读取清单文件与副本，避免大作业一次把整份 JSON 载入内存。"""
+        with self._connection() as conn:
+            manifest = conn.execute(
+                "SELECT job_id, version, state, strict_ready, manifest_hash, committed_at "
+                "FROM backup_job_manifests WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if manifest is None:
+                return None
+            total_files = conn.execute(
+                "SELECT COUNT(*) FROM backup_job_files WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+            total_copies = conn.execute(
+                "SELECT COUNT(*) FROM backup_job_copies WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+            offset = max(0, int(offset))
+            limit = max(1, int(limit))
+            file_rows = conn.execute(
+                """SELECT relative_path, source_path, file_size, mtime_ns,
+                          source_dev, source_ino, source_ctime_ns, checksum, algorithm
+                   FROM backup_job_files WHERE job_id = ?
+                   ORDER BY relative_path LIMIT ? OFFSET ?""",
+                (job_id, limit, offset),
+            ).fetchall()
+            copy_rows = conn.execute(
+                """SELECT target_path, relative_path, state, checksum,
+                          destination_dev, destination_ino, destination_size,
+                          destination_mtime_ns, destination_ctime_ns
+                   FROM backup_job_copies WHERE job_id = ?
+                   ORDER BY target_path, relative_path LIMIT ? OFFSET ?""",
+                (job_id, limit, offset),
+            ).fetchall()
+        return {
+            "job_id": manifest["job_id"],
+            "version": manifest["version"],
+            "state": manifest["state"],
+            "strict_ready": bool(manifest["strict_ready"]),
+            "manifest_hash": manifest["manifest_hash"],
+            "committed_at": manifest["committed_at"],
+            "total_files": total_files,
+            "total_copies": total_copies,
+            "offset": offset,
+            "limit": limit,
+            "has_more_files": offset + len(file_rows) < total_files,
+            "has_more_copies": offset + len(copy_rows) < total_copies,
+            "files": [dict(row) for row in file_rows],
+            "copies": [dict(row) for row in copy_rows],
+        }
+
+    def iter_manifest_files(self, job_id: str, batch_size: int = 500):
+        """流式迭代清单中的文件行（不加载 manifest_json）。"""
+        with self._connection() as conn:
+            cursor = conn.execute(
+                """SELECT relative_path, source_path, file_size, mtime_ns,
+                          source_dev, source_ino, source_ctime_ns, checksum, algorithm
+                   FROM backup_job_files WHERE job_id = ? ORDER BY relative_path""",
+                (job_id,),
+            )
+            while True:
+                rows = cursor.fetchmany(max(1, batch_size))
+                if not rows:
+                    return
+                yield from (dict(row) for row in rows)
 
     def list_all(self, project_id: str | None = None) -> list[dict]:
         with self._connection() as conn:

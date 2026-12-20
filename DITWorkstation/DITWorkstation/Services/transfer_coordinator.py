@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -22,12 +24,42 @@ class DeviceQuotaManager:
         self._limits: dict[tuple[str, int | str], int] = {}
         self._wait_lock = threading.Lock()
         self._last_wait_seconds = 0.0
+        self._queue_waiting = 0
+        self._queue_active = 0
+        self._max_queue_depth = 0
 
     @staticmethod
-    def _device_key(path: str | Path) -> tuple[str, int | str]:
+    def _darwin_disk_key(candidate: Path) -> tuple[str, int | str] | None:
+        """macOS 按物理磁盘 / APFS 容器归组。
+
+        APFS 同一容器下多个卷（disk3s1、disk3s5）共享底层设备并发，
+        若只按 st_dev 归组会误判为不同设备。解析 statfs 的挂载设备名，
+        将 ``diskNsM`` 归一为 ``diskN``。
+        """
+        if sys.platform != "darwin":
+            return None
+        try:
+            statvfs = os.statvfs(candidate)
+            mounted = getattr(statvfs, "f_mntfromname", b"")
+            if isinstance(mounted, bytes):
+                mounted = mounted.decode("utf-8", errors="ignore")
+            mounted = str(mounted or "")
+            match = re.match(r"^/?dev/disk(\d+)", mounted)
+            if match:
+                return ("apfs-container", f"disk{match.group(1)}")
+        except OSError:
+            pass
+        return None
+
+    @classmethod
+    def _device_key(cls, path: str | Path) -> tuple[str, int | str]:
         candidate = Path(path).expanduser()
         while not candidate.exists() and candidate != candidate.parent:
             candidate = candidate.parent
+        if sys.platform == "darwin":
+            disk_key = cls._darwin_disk_key(candidate)
+            if disk_key is not None:
+                return disk_key
         if os.name == "nt":
             try:
                 import ctypes
@@ -87,19 +119,34 @@ class DeviceQuotaManager:
                 for key in keys
             ]
         acquired = []
+        entered_active = False
         started = time.monotonic()
+        with self._wait_lock:
+            self._queue_waiting += 1
+            self._max_queue_depth = max(
+                self._max_queue_depth,
+                self._queue_waiting + self._queue_active,
+            )
         try:
             for semaphore in semaphores:
                 while not semaphore.acquire(timeout=poll_interval):
                     if cancel_check and cancel_check():
                         raise InterruptedError("等待存储设备配额时已取消")
                 acquired.append(semaphore)
-            if cancel_check and cancel_check():
-                raise InterruptedError("等待存储设备配额时已取消")
+                if cancel_check and cancel_check():
+                    raise InterruptedError("等待存储设备配额时已取消")
             with self._wait_lock:
                 self._last_wait_seconds = time.monotonic() - started
+                self._queue_waiting = max(0, self._queue_waiting - 1)
+                self._queue_active += 1
+                entered_active = True
             yield keys
         finally:
+            with self._wait_lock:
+                if entered_active:
+                    self._queue_active = max(0, self._queue_active - 1)
+                else:
+                    self._queue_waiting = max(0, self._queue_waiting - 1)
             for semaphore in reversed(acquired):
                 semaphore.release()
 
@@ -107,6 +154,31 @@ class DeviceQuotaManager:
     def last_wait_seconds(self) -> float:
         with self._wait_lock:
             return self._last_wait_seconds
+
+    @property
+    def queue_depth(self) -> int:
+        with self._wait_lock:
+            return self._queue_waiting
+
+    @property
+    def max_queue_depth(self) -> int:
+        with self._wait_lock:
+            return self._max_queue_depth
+
+    def stats(self) -> dict[str, int | float]:
+        """返回设备配额队列观测指标，供性能基准/日志采集。"""
+        with self._wait_lock:
+            return {
+                "waiting": self._queue_waiting,
+                "active": self._queue_active,
+                "max_queue_depth": self._max_queue_depth,
+                "last_wait_seconds": self._last_wait_seconds,
+            }
+
+    def reset_metrics(self) -> None:
+        with self._wait_lock:
+            self._max_queue_depth = 0
+            self._last_wait_seconds = 0.0
 
 
 DEVICE_QUOTAS = DeviceQuotaManager()

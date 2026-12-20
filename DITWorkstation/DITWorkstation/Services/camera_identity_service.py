@@ -125,13 +125,16 @@ def _candidate_files(root: Path, limit: int = 20) -> list[Path]:
                 try:
                     with os.scandir(sub) as entries:
                         for entry in entries:
-                            if entry.is_file(follow_symlinks=False) and config.is_media_file(
-                                entry.name
-                            ):
+                            if entry.is_file(
+                                follow_symlinks=False
+                            ) and config.is_media_file(entry.name):
                                 candidates.append(Path(entry.path))
                                 if len(candidates) >= limit:
                                     return candidates
-                            elif entry.is_dir(follow_symlinks=False) and len(next_dirs) < 32:
+                            elif (
+                                entry.is_dir(follow_symlinks=False)
+                                and len(next_dirs) < 32
+                            ):
                                 next_dirs.append(Path(entry.path))
                 except (OSError, PermissionError):
                     continue

@@ -1,7 +1,7 @@
 """媒体导入页面"""
 
 import hashlib
-import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import cast
@@ -45,7 +45,6 @@ from DITWorkstation.Models import Project
 from DITWorkstation.Services.media_import_service import MediaImportService
 from DITWorkstation.Services.thumbnail_service import SIZE_LARGE
 from DITWorkstation.Utils import (
-    find_overwrite_conflicts,
     format_size,
     get_db_service,
     get_thumbnail_service,
@@ -80,16 +79,83 @@ from DITWorkstation.Views.Widgets.status_panel import StatusPanel
 
 
 class ScanFileTableModel(QAbstractTableModel):
-    """On demand table rendering for large scan results."""
+    """分页渲染大目录扫描结果，勾选状态跨页保留在完整数据集中。"""
 
     selection_changed = Signal()
     headers = ("导入", "文件名", "类型", "大小", "修改时间", "路径")
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, page_size: int | None = None):
         super().__init__(parent)
+        from DITWorkstation.App import config
+
+        self._all_records: list[tuple[str, int, float, str]] = []
         self.records: list[tuple[str, int, float, str]] = []
         self.checked = bytearray()
         self.checked_count = 0
+        self._page_size = max(1, int(page_size or config.import_page_size))
+        self._page_index = 0
+
+    @property
+    def total_count(self) -> int:
+        return len(self._all_records)
+
+    @property
+    def total_size(self) -> int:
+        return sum(record[1] for record in self._all_records)
+
+    @property
+    def page_size(self) -> int:
+        return self._page_size
+
+    @property
+    def page_index(self) -> int:
+        return self._page_index
+
+    @property
+    def page_count(self) -> int:
+        if not self._all_records:
+            return 1
+        return (len(self._all_records) + self._page_size - 1) // self._page_size
+
+    def page_info(self) -> dict:
+        start = self._page_index * self._page_size
+        return {
+            "page": self._page_index + 1,
+            "page_count": self.page_count,
+            "page_size": self._page_size,
+            "total": len(self._all_records),
+            "start": start,
+            "end": min(len(self._all_records), start + self._page_size),
+        }
+
+    def _refresh_page(self):
+        start = self._page_index * self._page_size
+        end = min(len(self._all_records), start + self._page_size)
+        self.records = self._all_records[start:end]
+
+    def set_page_size(self, size: int):
+        self._page_size = max(1, int(size))
+        self._page_index = 0
+        self.beginResetModel()
+        self._refresh_page()
+        self.endResetModel()
+
+    def set_page(self, page_index: int):
+        bounded = max(0, min(self.page_count - 1, int(page_index)))
+        if bounded == self._page_index:
+            return
+        self.beginResetModel()
+        self._page_index = bounded
+        self._refresh_page()
+        self.endResetModel()
+
+    def record_at(self, row: int):
+        if 0 <= row < len(self.records):
+            return self.records[row]
+        return None
+
+    def global_index(self, row: int) -> int:
+        return self._page_index * self._page_size + row
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.records)
@@ -108,7 +174,8 @@ class ScanFileTableModel(QAbstractTableModel):
         path, size, mtime, type_label = self.records[index.row()]
         column = index.column()
         if role == Qt.CheckStateRole and column == 0:
-            return Qt.Checked if self.checked[index.row()] else Qt.Unchecked
+            checked = self.checked[self.global_index(index.row())]
+            return Qt.Checked if checked else Qt.Unchecked
         if role == Qt.UserRole and column == 0:
             return path
         if role != Qt.DisplayRole:
@@ -135,8 +202,9 @@ class ScanFileTableModel(QAbstractTableModel):
         if role != Qt.CheckStateRole or not index.isValid() or index.column() != 0:
             return False
         checked = int(value == Qt.Checked)
-        previous = self.checked[index.row()]
-        self.checked[index.row()] = checked
+        global_index = self.global_index(index.row())
+        previous = self.checked[global_index]
+        self.checked[global_index] = checked
         if checked != previous:
             self.checked_count += 1 if checked else -1
         self.dataChanged.emit(index, index, [Qt.CheckStateRole])
@@ -145,18 +213,32 @@ class ScanFileTableModel(QAbstractTableModel):
 
     def replace_records(self, records):
         self.beginResetModel()
-        self.records = records
-        self.checked = bytearray(b"\x01") * len(records)
-        self.checked_count = len(records)
+        self._all_records = list(records)
+        self._page_index = 0
+        self.checked = bytearray(b"\x01") * len(self._all_records)
+        self.checked_count = len(self._all_records)
+        self._refresh_page()
         self.endResetModel()
         self.selection_changed.emit()
 
     def selected_paths(self):
-        return [record[0] for i, record in enumerate(self.records) if self.checked[i]]
+        return [
+            record[0] for i, record in enumerate(self._all_records) if self.checked[i]
+        ]
+
+    def selected_stats(self) -> tuple[int, int]:
+        """返回 (已选数量, 已选总字节数)，用于后台预检。"""
+        count = 0
+        total_size = 0
+        for index, record in enumerate(self._all_records):
+            if self.checked[index]:
+                count += 1
+                total_size += record[1]
+        return count, total_size
 
     def set_all_checked(self, checked):
-        self.checked = bytearray([int(checked)]) * len(self.records)
-        self.checked_count = len(self.records) if checked else 0
+        self.checked = bytearray([int(checked)]) * len(self._all_records)
+        self.checked_count = len(self._all_records) if checked else 0
         if self.records:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -167,7 +249,7 @@ class ScanFileTableModel(QAbstractTableModel):
 
     def invert_checked(self):
         self.checked = bytearray(1 - state for state in self.checked)
-        self.checked_count = len(self.records) - self.checked_count
+        self.checked_count = len(self._all_records) - self.checked_count
         if self.records:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -177,22 +259,75 @@ class ScanFileTableModel(QAbstractTableModel):
         self.selection_changed.emit()
 
 
+class PathDropLineEdit(QLineEdit):
+    """支持拖入文件夹的路径输入框（轻量拖拽 + 可编辑路径）。"""
+
+    path_dropped = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    @staticmethod
+    def dropped_directory(mime) -> str:
+        if mime is None or not mime.hasUrls():
+            return ""
+        for url in mime.urls():
+            local = url.toLocalFile()
+            if not local:
+                continue
+            candidate = Path(local)
+            try:
+                if candidate.is_dir():
+                    return str(candidate)
+                if candidate.is_file():
+                    return str(candidate.parent)
+            except OSError:
+                continue
+        return ""
+
+    def dragEnterEvent(self, event):
+        if self.dropped_directory(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self.dropped_directory(event.mimeData())
+        if path:
+            self.setText(path)
+            self.path_dropped.emit(path)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class MediaImportView(RefreshOnShowView):
     """媒体导入视图"""
 
     # 缩略图预览完成信号（由 ThumbnailService.thumbnail_ready 桥接）
     _preview_ready = Signal(str, QPixmap)
+    _byte_progress = Signal(int, int, float)
+    _preflight_done = Signal(object)
+    _preflight_error = Signal(str)
 
     def __init__(self):
         super().__init__()
+        self.setAcceptDrops(True)
         # 注入共享 db_service 单例，避免与其它视图各自新建 DatabaseService
         self.db_service = get_db_service()
         self.import_service = MediaImportService(db_service=self.db_service)
         self.current_project: Project | None = None
+        self._preflight_thread: threading.Thread | None = None
+        self._preflight_active = False
+        self._cloud_placeholders: list[str] = []
         self.task_vm = TaskViewModel(self, task_store=self.db_service)
         self.task_vm.finished.connect(self._on_import_finished)
         self.task_vm.error.connect(self._on_import_error)
         self.task_vm.progress.connect(self._on_progress)
+        self._byte_progress.connect(self._on_byte_progress)
+        self._preflight_done.connect(self._on_preflight_done)
+        self._preflight_error.connect(self._on_preflight_error)
         self._scan_vm = TaskViewModel(self, task_store=self.db_service)
         self._scan_vm.finished.connect(self._on_scan_finished)
         self._scan_vm.error.connect(self._on_scan_error)
@@ -264,9 +399,10 @@ class MediaImportView(RefreshOnShowView):
         source_layout = QVBoxLayout(source_group)
 
         source_row = QHBoxLayout()
-        self.source_edit = QLineEdit()
-        self.source_edit.setPlaceholderText("选择要导入的文件夹...")
+        self.source_edit = PathDropLineEdit()
+        self.source_edit.setPlaceholderText("选择或拖入要导入的文件夹...")
         self.source_edit.setReadOnly(False)
+        self.source_edit.path_dropped.connect(self._on_source_path_dropped)
         browse_btn = QPushButton("浏览…")
         browse_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
         browse_btn.clicked.connect(self._select_folder)
@@ -444,6 +580,23 @@ class MediaImportView(RefreshOnShowView):
         files_row.addWidget(self.files_table, 1)
         files_row.addWidget(preview_panel)
         files_layout.addLayout(files_row, 1)
+
+        page_row = QHBoxLayout()
+        page_row.addStretch()
+        self.prev_page_btn = QPushButton("上一页")
+        self.prev_page_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
+        self.prev_page_btn.clicked.connect(self._prev_page)
+        page_row.addWidget(self.prev_page_btn)
+        self.page_label = QLabel("")
+        self.page_label.setStyleSheet(
+            f"color: {COLOR.TEXT_SECONDARY}; font-size: {FONT_SIZE.SM}px;"
+        )
+        page_row.addWidget(self.page_label)
+        self.next_page_btn = QPushButton("下一页")
+        self.next_page_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
+        self.next_page_btn.clicked.connect(self._next_page)
+        page_row.addWidget(self.next_page_btn)
+        files_layout.addLayout(page_row)
 
         self.files_label = QLabel("")
         self.files_label.setStyleSheet(
@@ -749,6 +902,48 @@ class MediaImportView(RefreshOnShowView):
         if path:
             self.source_edit.setText(path)
 
+    def _on_source_path_dropped(self, path: str):
+        self._log(f"已拖入源目录: {path}")
+        self.status_banner.set_status(
+            "info", f"已选择源目录：{path}，点击「扫描」开始扫描"
+        )
+
+    def dragEnterEvent(self, event):
+        if PathDropLineEdit.dropped_directory(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = PathDropLineEdit.dropped_directory(event.mimeData())
+        if path:
+            self.source_edit.setText(path)
+            self._on_source_path_dropped(path)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def _prev_page(self):
+        if self.files_model.page_index > 0:
+            self.files_model.set_page(self.files_model.page_index - 1)
+            self._update_pagination_controls()
+
+    def _next_page(self):
+        if self.files_model.page_index + 1 < self.files_model.page_count:
+            self.files_model.set_page(self.files_model.page_index + 1)
+            self._update_pagination_controls()
+
+    def _update_pagination_controls(self):
+        if not hasattr(self, "page_label"):
+            return
+        info = self.files_model.page_info()
+        self.page_label.setText(
+            f"第 {info['page']} / {info['page_count']} 页"
+            f"（当前 {info['start'] + 1 if info['end'] > info['start'] else 0}-{info['end']}，共 {info['total']} 条）"
+        )
+        self.prev_page_btn.setEnabled(info["page"] > 1)
+        self.next_page_btn.setEnabled(info["page"] < info["page_count"])
+
     def set_source_folder(self, path: str, auto_scan: bool = True):
         """由外部（如存储卡自动识别）设置导入源目录。
 
@@ -828,6 +1023,7 @@ class MediaImportView(RefreshOnShowView):
         progress_callback=None,
     ):
         risky_source, risk_reason = is_network_or_synced_path(folder)
+        cloud_placeholders: list[str] = []
         files, metadata = self.import_service.scan_media_folder_with_metadata(
             folder,
             recursive=recursive,
@@ -836,13 +1032,20 @@ class MediaImportView(RefreshOnShowView):
             include_raw=include_raw,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
+            cloud_placeholders=cloud_placeholders,
         )
         total_size = 0
         for file_path in files:
             if cancel_check and cancel_check():
                 raise InterruptedError("文件扫描已取消")
             total_size += metadata.get(str(file_path), (0, 0.0))[0]
-        return files, metadata, total_size, risk_reason if risky_source else ""
+        return (
+            files,
+            metadata,
+            total_size,
+            risk_reason if risky_source else "",
+            cloud_placeholders,
+        )
 
     @Slot(str, float, str)
     def _on_scan_progress(self, _target, _fraction, message):
@@ -850,19 +1053,64 @@ class MediaImportView(RefreshOnShowView):
 
     @Slot(object)
     def _on_scan_finished(self, result):
-        files, self._scan_metadata, total_size, risk_reason = result
+        if isinstance(result, tuple) and len(result) >= 4:
+            files = result[0]
+            self._scan_metadata = result[1]
+            total_size = result[2]
+            risk_reason = result[3]
+            placeholders = result[4] if len(result) > 4 else []
+        else:
+            return
+        self._cloud_placeholders = list(placeholders or [])
         self.scan_btn.setEnabled(True)
         self.cancel_scan_btn.setEnabled(False)
         self._all_scanned_files = files
         self._apply_time_filter()
+        placeholder_note = ""
+        manifest_path = ""
+        if self._cloud_placeholders:
+            manifest_path = self._write_cloud_placeholder_manifest(
+                self._cloud_placeholders, self.source_edit.text()
+            )
+            placeholder_note = (
+                f"；跳过云端占位文件 {len(self._cloud_placeholders)} 个"
+                + (f"（清单: {manifest_path}）" if manifest_path else "")
+            )
+            self._log(f"云端占位文件清单: {manifest_path or '(未写入)'}")
+            for item in self._cloud_placeholders[:50]:
+                self._log(f"  跳过云占位: {item}")
         self.status_banner.set_status(
             "warning" if risk_reason else "success",
             f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}"
-            + (f"。源目录位于{risk_reason}，读取可能触发云端下载或网络等待。" if risk_reason else ""),
+            + placeholder_note
+            + (
+                f"。源目录位于{risk_reason}，读取可能触发云端下载或网络等待。"
+                if risk_reason
+                else ""
+            ),
         )
         self._log(
             f"扫描完成: 发现 {len(files)} 个媒体文件, 总大小 {format_size(total_size)}"
+            + placeholder_note
         )
+
+    def _write_cloud_placeholder_manifest(
+        self, placeholders: list[str], source_folder: str
+    ) -> str:
+        """把跳过的云占位/仅云端文件清单写入应用日志目录，便于用户排查。"""
+        try:
+            from DITWorkstation.App import config
+
+            log_dir = Path(config.log_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+            manifest = log_dir / f"cloud_placeholders_{stamp}.txt"
+            lines = [f"# 源目录: {source_folder}", *placeholders]
+            manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return str(manifest)
+        except OSError as exc:
+            logger.warning(f"写入云占位清单失败: {exc}")
+            return ""
 
     @Slot(str)
     def _on_scan_error(self, error):
@@ -957,6 +1205,7 @@ class MediaImportView(RefreshOnShowView):
             )
 
         self.files_model.replace_records(rows)
+        self._update_pagination_controls()
         sync_empty_state(self.files_table)
 
     def _selected_files(self) -> list:
@@ -973,25 +1222,38 @@ class MediaImportView(RefreshOnShowView):
 
     def _update_selected_label(self):
         """更新已选计数与导入按钮可用状态。"""
-        total = len(self.files_model.records)
+        total = self.files_model.total_count
         selected = self.files_model.checked_count
         self.selected_label.setText(f"已选 {selected} / {total}")
-        self.import_btn.setEnabled(selected > 0 and self.current_project is not None)
+        self.import_btn.setEnabled(
+            selected > 0
+            and self.current_project is not None
+            and not self._is_preflight_running()
+        )
+
+    def _is_preflight_running(self) -> bool:
+        return self._preflight_active
 
     def _on_selection_changed(self):
-        """行选中变化 → 请求缩略图预览。"""
+        """行选中变化 → 请求缩略图预览（新代次取消旧任务）。"""
         index = self.files_table.currentIndex()
         if not index.isValid():
             return
-        if index.row() >= len(self.files_model.records):
+        record = self.files_model.record_at(index.row())
+        if record is None:
             return
-        file_path = self.files_model.records[index.row()][0]
+        file_path = record[0]
         self._preview_key = hashlib.md5(file_path.encode("utf-8")).hexdigest()
         self.preview_label.setText("生成缩略图中…")
         self.preview_info.setText(Path(file_path).name)
         asset_type = self.import_service.classify_media_type(file_path).value
+        generation = self.thumbnail_service.start_generation()
         pix = self.thumbnail_service.get_thumbnail(
-            self._preview_key, file_path, asset_type, SIZE_LARGE
+            self._preview_key,
+            file_path,
+            asset_type,
+            SIZE_LARGE,
+            generation=generation,
         )
         if pix is not None:
             self._apply_preview(self._preview_key, pix)
@@ -1012,9 +1274,10 @@ class MediaImportView(RefreshOnShowView):
         """双击待导入文件 → 打开所在目录。"""
         if not index.isValid():
             return
-        if index.row() >= len(self.files_model.records):
+        record = self.files_model.record_at(index.row())
+        if record is None:
             return
-        path = self.files_model.records[index.row()][0]
+        path = record[0]
         open_in_file_manager(path)
 
     def _on_files_context_menu(self, pos):
@@ -1022,9 +1285,10 @@ class MediaImportView(RefreshOnShowView):
         index = self.files_table.indexAt(pos)
         if not index.isValid():
             return
-        if index.row() >= len(self.files_model.records):
+        record = self.files_model.record_at(index.row())
+        if record is None:
             return
-        path = self.files_model.records[index.row()][0]
+        path = record[0]
         menu = QMenu(self)
         action_open = menu.addAction("打开所在目录")
         action_copy = menu.addAction("复制文件路径")
@@ -1037,6 +1301,8 @@ class MediaImportView(RefreshOnShowView):
     def _start_import(self):
         if not self.current_project:
             QMessageBox.warning(self, "提示", "请先选择项目")
+            return
+        if self._is_preflight_running() or self.task_vm.is_running():
             return
 
         selected_files = self._selected_files()
@@ -1061,71 +1327,73 @@ class MediaImportView(RefreshOnShowView):
                 resolve_project_directory(ws.path, self.current_project.name)
             )
 
-            source_root = Path(self.source_edit.text()).expanduser()
-            target_root = Path(workspace_dir).expanduser()
-            try:
-                if target_root.absolute().is_relative_to(source_root.absolute()):
-                    QMessageBox.warning(
-                        self,
-                        "目标目录无效",
-                        "复制目标位于源目录中。请把目标目录移到源目录之外。",
-                    )
-                    return
-            except OSError:
-                pass
-            selected_size = sum(
-                record[1]
-                for index, record in enumerate(self.files_model.records)
-                if self.files_model.checked[index]
-            )
-            selected_oversized = any(
-                record[1] > 4 * 1024**3 - 1
-                for index, record in enumerate(self.files_model.records)
-                if self.files_model.checked[index]
-            )
-            try:
-                from DITWorkstation.Services.backup_service import BackupService
+        source_root = self.source_edit.text()
+        self._preflight_active = True
+        self.import_btn.setEnabled(False)
+        self.status_label.setText("正在后台预检目标与冲突…")
+        self._log("开始后台预检（空间/冲突/文件系统限制）…")
 
-                if BackupService._is_fat32_path(str(target_root)) and selected_oversized:
-                    QMessageBox.warning(
-                        self,
-                        "文件系统限制",
-                        "目标卷使用 FAT32，无法保存大于 4 GiB 的单个文件。",
-                    )
-                    return
-            except OSError:
-                pass
+        def run_preflight() -> None:
             try:
-                usage_path = target_root if target_root.exists() else target_root.parent
-                if shutil.disk_usage(usage_path).free < selected_size:
-                    QMessageBox.warning(
-                        self,
-                        "空间不足",
-                        f"目标剩余空间不足。需要 {format_size(selected_size)}。",
-                    )
-                    return
-            except OSError as exc:
-                self._log(f"无法预检目标剩余空间: {exc}")
+                preflight = self.import_service.preflight_import(
+                    selected_files,
+                    copy_to_workspace=copy_to_workspace,
+                    workspace_dir=workspace_dir,
+                    source_root=source_root,
+                )
+            except Exception as exc:
+                self._preflight_error.emit(str(exc))
+                return
+            self._preflight_done.emit(
+                {
+                    "preflight": preflight,
+                    "selected_files": selected_files,
+                    "copy_to_workspace": copy_to_workspace,
+                    "workspace_dir": workspace_dir,
+                    "source_root": source_root,
+                }
+            )
 
-            # 覆盖确认：检查目标目录中是否已存在同名文件（两种模式共用）
-            try:
-                source_names = [Path(p).name for p in selected_files]
-                conflicts = find_overwrite_conflicts(source_names, [workspace_dir])
-                if conflicts:
-                    names = next(iter(conflicts.values()))
-                    preview = "、".join(names[:5]) + ("…" if len(names) > 5 else "")
-                    reply = QMessageBox.question(
-                        self,
-                        "存在同名文件",
-                        f"工作区目标目录中已存在 {len(names)} 个同名文件，继续复制将覆盖：\n\n  · {preview}\n\n是否继续？",
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    if reply != QMessageBox.Yes:
-                        self._log("用户取消导入：目标目录存在同名文件")
-                        return
-            except Exception as e:
-                self._log(f"（警告）覆盖冲突检测失败: {e}")
+        self._preflight_thread = threading.Thread(
+            target=run_preflight, name="dit-import-preflight", daemon=True
+        )
+        self._preflight_thread.start()
+
+    @Slot(object)
+    def _on_preflight_done(self, payload):
+        self._preflight_active = False
+        preflight = payload.get("preflight") or {}
+        selected_files = payload.get("selected_files") or []
+        copy_to_workspace = bool(payload.get("copy_to_workspace"))
+        workspace_dir = payload.get("workspace_dir")
+        source_root = payload.get("source_root", self.source_edit.text())
+        if not self.current_project:
+            self._update_selected_label()
+            return
+        if not preflight.get("ok"):
+            error = preflight.get("error") or "预检失败"
+            QMessageBox.warning(self, "预检未通过", error)
+            self._log(f"预检未通过: {error}")
+            self.status_label.setText("预检未通过")
+            self._update_selected_label()
+            return
+        warning = preflight.get("warning")
+        if warning:
+            self._log(f"（警告）{warning}")
+        names = preflight.get("conflicts") or []
+        if names:
+            preview = "、".join(names[:5]) + ("…" if len(names) > 5 else "")
+            reply = QMessageBox.question(
+                self,
+                "存在同名文件",
+                f"工作区目标目录中已存在 {len(names)} 个同名文件，继续复制将覆盖：\n\n  · {preview}\n\n是否继续？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                self._log("用户取消导入：目标目录存在同名文件")
+                self._update_selected_label()
+                return
 
         # 个人模式固定不关联拍摄日志（不依赖已隐藏控件的取值）
         log_id = self.log_combo.currentData() if is_enabled("shooting_log") else None
@@ -1141,6 +1409,10 @@ class MediaImportView(RefreshOnShowView):
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
         self._cancel_requested = False
+        self.status_label.setText("正在导入...")
+
+        def report_bytes(done: int, total_bytes: int, speed_mbps: float):
+            self._byte_progress.emit(done, total_bytes, speed_mbps)
 
         self.task_vm.start(
             self.import_service.import_assets,
@@ -1149,24 +1421,42 @@ class MediaImportView(RefreshOnShowView):
             compute_checksum=self.checksum_check.isChecked(),
             copy_to_workspace=copy_to_workspace,
             workspace_dir=workspace_dir,
-            source_root=self.source_edit.text(),
+            source_root=source_root,
             log_id=log_id,
             scene=scene,
             shot=shot,
             cancel_check=lambda: self._cancel_requested,
             inject_progress=True,
+            byte_progress_callback=report_bytes,
             task_name="媒体导入",
             project_id=self.current_project.project_id,
             recovery_info={
-                "source_path": self.source_edit.text(),
+                "source_path": source_root,
                 "file_count": len(selected_files),
             },
         )
-
         if workspace_dir:
             self._log(f"复制目标: {workspace_dir}")
         self._log("开始导入...")
-        self.status_label.setText("正在导入...")
+
+    @Slot(str)
+    def _on_preflight_error(self, error: str):
+        self._preflight_active = False
+        self._log(f"后台预检失败: {error}")
+        self.status_label.setText("预检失败")
+        self._update_selected_label()
+        show_error(title="预检失败", description=error, details=error, parent=self)
+
+    @Slot(int, int, float)
+    def _on_byte_progress(self, done: int, total_bytes: int, speed_mbps: float):
+        if total_bytes <= 0:
+            return
+        percent = max(0, min(100, int(done / total_bytes * 100)))
+        self.progress_bar.setValue(percent)
+        self.status_label.setText(
+            f"正在导入: {format_size(done)} / {format_size(total_bytes)}"
+            f"（{percent}%，{speed_mbps:.1f} MB/s）"
+        )
 
     def _cancel_import(self):
         if self.task_vm.is_running():
@@ -1183,7 +1473,7 @@ class MediaImportView(RefreshOnShowView):
 
     @Slot(object)
     def _on_import_finished(self, result):
-        self.import_btn.setEnabled(True)
+        self._update_selected_label()
         self.cancel_btn.setEnabled(False)
         self.progress_bar.setValue(100)
 
@@ -1199,6 +1489,18 @@ class MediaImportView(RefreshOnShowView):
         skipped = result.get("skipped", 0)
         failed = result.get("failed", 0)
         cancelled = result.get("cancelled", False)
+        metrics = result.get("metrics") or {}
+        if metrics:
+            self._log(
+                "导入性能指标: "
+                f"耗时 {metrics.get('elapsed_seconds', 0)}s, "
+                f"吞吐 {metrics.get('throughput_mbps', 0)} MB/s, "
+                f"最大队列深度 {metrics.get('queue_depth_max', 0)}, "
+                f"持久化档位 {metrics.get('persistence_mode', '')}"
+            )
+        metadata_queued = int(result.get("metadata_queued", 0) or 0)
+        if metadata_queued:
+            self._log(f"元数据读取超时 {metadata_queued} 个，已加入后台回填队列")
 
         if cancelled:
             self.status_label.setText(

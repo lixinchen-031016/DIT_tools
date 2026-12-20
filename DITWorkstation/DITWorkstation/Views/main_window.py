@@ -1,6 +1,7 @@
 """主窗口与导航框架"""
 
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal, Slot
@@ -419,6 +420,8 @@ class MainWindow(QMainWindow):
         # 存储卡监控保留全部模式：极简模式下「检测到存储卡→跳转导入」是核心辅助能力
         self.volume_monitor = VolumeMonitor(self)
         self.volume_monitor.volume_mounted.connect(self._on_volume_mounted)
+        self.volume_monitor.volume_unmounted.connect(self._on_volume_unmounted)
+        self._recent_mount_events: dict[str, float] = {}
         self.volume_monitor.start()
 
         self.card_automation_worker = None
@@ -1128,11 +1131,26 @@ class MainWindow(QMainWindow):
         """从多卡队列取出一张卡启动自动化（与单卡触发走同一流程）。"""
         self._start_card_automation(path)
 
+    def _on_volume_unmounted(self, path: str):
+        self._recent_mount_events.pop(path, None)
+
     def _on_volume_mounted(self, path: str):
         """检测到新存储卡：跳转导入视图，并按需入多卡自动队列。"""
         # KIOSK 窗口打开期间由其处理卡片事件（避免双重触发）
         if self._kiosk_active:
             return
+        # 同一挂载点短时间重复事件（文件系统事件 + 轮询兜底）防抖，避免重复扫描
+        now = time.monotonic()
+        last = self._recent_mount_events.get(path, 0.0)
+        if now - last < 3.0:
+            logger.debug(f"忽略重复挂载事件: {path}")
+            return
+        self._recent_mount_events[path] = now
+        # 清理过期事件记录
+        for stale in [
+            p for p, ts in self._recent_mount_events.items() if now - ts > 60
+        ]:
+            self._recent_mount_events.pop(stale, None)
         auto_detect = getattr(config, "auto_detect_volume", True)
         auto_queue = (
             self.card_batch_queue is not None
@@ -1148,7 +1166,9 @@ class MainWindow(QMainWindow):
                 self.import_view.set_source_folder(path, auto_scan=not auto_queue)
             self.card_camera_info = None
         if auto_detect or auto_queue:
-            threading.Thread(target=self._inspect_card, args=(path,), daemon=True).start()
+            threading.Thread(
+                target=self._inspect_card, args=(path,), daemon=True
+            ).start()
 
     def _inspect_card(self, path: str):
         """后台采集卡指纹、擦除保护状态和相机信息。"""

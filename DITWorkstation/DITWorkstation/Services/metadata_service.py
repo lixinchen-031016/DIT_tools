@@ -4,12 +4,18 @@ MetadataService 负责读取图片、RAW 与视频元数据。
 与 RenameService 零耦合，独立演进。
 """
 
+import io
+import json
 import math
 import os
+import struct
 import sys
+import threading
+import time
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
+from typing import cast
 
 from DITWorkstation.Models import MediaMetadata, VideoMetadata
 from DITWorkstation.Utils import logger
@@ -48,6 +54,11 @@ _RAW_EXTS = {
     ".pef",
     ".srw",
 }
+
+# Canon CR3 使用 ISO BMFF 容器，EXIF 被拆到 moov 下的 uuid 盒子中，
+# 每个 CMT* 盒子本身是带 TIFF 头的独立 IFD。exifread 不能直接识别 CR3。
+_CR3_BOX_TYPES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"udta"}
+_CR3_CMT_BOXES = (b"CMT1", b"CMT2", b"CMT4")
 
 
 class MetadataService:
@@ -151,8 +162,11 @@ class MetadataService:
         try:
             import exifread
 
-            with open(path, "rb") as fh:
-                tags = exifread.process_file(fh, details=True)
+            if path.suffix.lower() == ".cr3":
+                tags = MetadataService._load_cr3_cmt_tags(path, details=True)
+            else:
+                with open(path, "rb") as fh:
+                    tags = exifread.process_file(fh, details=True)
             for key in (
                 "MakerNote LensModel",
                 "MakerNote LensType",
@@ -200,8 +214,89 @@ class MetadataService:
         """读取原始 EXIF 标签；依赖或文件问题由调用方统一降级。"""
         import exifread
 
+        if path.suffix.lower() == ".cr3":
+            tags = MetadataService._load_cr3_cmt_tags(path, details=False)
+            if tags:
+                return tags
         with open(path, "rb") as fh:
             return exifread.process_file(fh, details=False)
+
+    @staticmethod
+    def _iter_iso_boxes(fh, start: int, end: int):
+        """遍历 ISO BMFF 盒子，返回 (box_type, payload_offset, box_end)。"""
+        offset = start
+        while offset + 8 <= end:
+            fh.seek(offset)
+            header = fh.read(8)
+            if len(header) < 8:
+                return
+            size, box_type = struct.unpack(">I4s", header)
+            header_size = 8
+            if size == 1:
+                extra = fh.read(8)
+                if len(extra) < 8:
+                    return
+                size = struct.unpack(">Q", extra)[0]
+                header_size = 16
+            elif size == 0:
+                size = end - offset
+            if size < header_size or offset + size > end:
+                return
+            yield box_type, offset + header_size, offset + size
+            offset += size
+
+    @staticmethod
+    def _load_cr3_cmt_tags(path: Path, *, details: bool) -> dict:
+        """解析 Canon CR3 的 CMT1/CMT2(/CMT3) 盒子并合并 exifread 标签。"""
+        import exifread
+
+        merged: dict = {}
+        try:
+            file_size = path.stat().st_size
+            with open(path, "rb") as fh:
+                cmt_boxes: list[tuple[bytes, int, int]] = []
+                top_boxes = list(MetadataService._iter_iso_boxes(fh, 0, file_size))
+                for box_type, payload, box_end in top_boxes:
+                    if box_type != b"moov":
+                        continue
+                    for (
+                        sub_type,
+                        sub_payload,
+                        sub_end,
+                    ) in MetadataService._iter_iso_boxes(fh, payload, box_end):
+                        if sub_type == b"uuid":
+                            # uuid 盒子前 16 字节为 Canon UUID，之后是 CMT* 子盒子
+                            cmt_start = sub_payload + 16
+                            for (
+                                cmt_type,
+                                cmt_payload,
+                                cmt_end,
+                            ) in MetadataService._iter_iso_boxes(
+                                fh, cmt_start, sub_end
+                            ):
+                                if cmt_type in (b"CMT1", b"CMT2", b"CMT3", b"CMT4"):
+                                    cmt_boxes.append((cmt_type, cmt_payload, cmt_end))
+                        elif sub_type in (b"CMT1", b"CMT2", b"CMT3", b"CMT4"):
+                            cmt_boxes.append((sub_type, sub_payload, sub_end))
+                wanted = _CR3_CMT_BOXES if not details else (*_CR3_CMT_BOXES, b"CMT3")
+                # CMT3（MakerNote）体积较大且很多机型 CMT2 已含镜头型号，
+                # 仅当标准字段解析后仍缺少镜头时才按需读取。
+                need_cmt3 = details
+                for cmt_type, cmt_payload, cmt_end in cmt_boxes:
+                    if cmt_type not in wanted:
+                        continue
+                    if cmt_type == b"CMT3" and not need_cmt3:
+                        continue
+                    fh.seek(cmt_payload)
+                    payload_size = min(cmt_end - cmt_payload, 4 * 1024 * 1024)
+                    data = fh.read(payload_size)
+                    if len(data) < 8 or data[:2] not in (b"II", b"MM"):
+                        continue
+                    tags = exifread.process_file(io.BytesIO(data), details=details)
+                    merged.update(tags)
+        except (OSError, struct.error, ValueError) as e:
+            logger.debug(f"CR3 元数据解析失败 ({path}): {e}")
+        return merged
 
     @classmethod
     def _apply_pillow_exif(cls, path: Path, metadata: MediaMetadata):
@@ -467,6 +562,49 @@ class MetadataService:
         except Exception as e:
             logger.debug(f"Pillow 读取尺寸失败 ({path}): {e}")
 
+    @staticmethod
+    def _call_with_timeout(func, timeout: float):
+        """在守护线程中执行可能阻塞的元数据解析，超时抛 TimeoutError。"""
+        result: list[tuple[str, object]] = []
+        done = threading.Event()
+
+        def runner() -> None:
+            try:
+                result.append(("ok", func()))
+            except BaseException as exc:
+                result.append(("err", exc))
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=runner, daemon=True)
+        thread.start()
+        if not done.wait(max(0.001, timeout)):
+            raise TimeoutError("元数据读取超时")
+        state, value = result[0]
+        if state == "err":
+            raise cast(BaseException, value)
+        return value
+
+    def read_metadata_with_timeout(
+        self, file_path: str, timeout: float = 5.0
+    ) -> MediaMetadata:
+        """读取图片/RAW 元数据，超时中断等待（防止异常文件卡死导入线程）。"""
+        return cast(
+            MediaMetadata,
+            self._call_with_timeout(lambda: self.read_metadata(file_path), timeout),
+        )
+
+    def read_video_metadata_with_timeout(
+        self, file_path: str, timeout: float = 5.0
+    ) -> VideoMetadata:
+        """读取视频元数据，超时中断等待。"""
+        return cast(
+            VideoMetadata,
+            self._call_with_timeout(
+                lambda: self.read_video_metadata(file_path), timeout
+            ),
+        )
+
     def batch_read_metadata(self, file_paths: list[str]) -> list[MediaMetadata]:
         """批量读取元数据"""
         return [self.read_metadata(fp) for fp in file_paths]
@@ -702,3 +840,157 @@ def _xmp_escape(text: str) -> str:
     import html
 
     return html.escape(str(text), quote=True)
+
+
+class MetadataBackfillQueue:
+    """元数据超时回填队列：单后台线程低并发重试，避免阻塞导入主流程。"""
+
+    def __init__(self, max_retries: int = 2):
+        self._queue: list[dict] = []
+        self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._pending = 0
+        self._busy = False
+        self._max_retries = max_retries
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+        self._completed = 0
+        self._failed = 0
+
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return self._pending
+
+    @property
+    def completed_count(self) -> int:
+        with self._lock:
+            return self._completed
+
+    @property
+    def failed_count(self) -> int:
+        with self._lock:
+            return self._failed
+
+    def enqueue(
+        self,
+        *,
+        project_id: str,
+        asset_id: str,
+        file_path: str,
+        asset_type: str,
+        db_service,
+        timeout: float = 5.0,
+    ) -> None:
+        with self._lock:
+            self._pending += 1
+            self._queue.append(
+                {
+                    "project_id": project_id,
+                    "asset_id": asset_id,
+                    "file_path": file_path,
+                    "asset_type": asset_type,
+                    "db_service": db_service,
+                    "timeout": timeout,
+                    "attempts": 0,
+                }
+            )
+            if self._thread is None or not self._thread.is_alive():
+                self._stopped = False
+                self._thread = threading.Thread(
+                    target=self._worker, name="dit-metadata-backfill", daemon=True
+                )
+                self._thread.start()
+            self._idle.notify_all()
+
+    def _process_task(self, task: dict) -> bool:
+        service = MetadataService()
+        try:
+            if task["asset_type"] == "video":
+                vm = service.read_video_metadata_with_timeout(
+                    task["file_path"], task["timeout"]
+                )
+                update = {
+                    "asset_id": task["asset_id"],
+                    "width": vm.width or 0,
+                    "height": vm.height or 0,
+                    "duration_seconds": vm.duration_seconds or 0.0,
+                    "video_metadata": json.dumps(
+                        {
+                            "codec": vm.codec,
+                            "frame_rate": vm.frame_rate,
+                            "bit_rate": vm.bit_rate,
+                            "audio_codec": vm.audio_codec,
+                            "audio_sample_rate": vm.audio_sample_rate,
+                        }
+                    ),
+                }
+            else:
+                meta = service.read_metadata_with_timeout(
+                    task["file_path"], task["timeout"]
+                )
+                update = {
+                    "asset_id": task["asset_id"],
+                    "width": meta.width or 0,
+                    "height": meta.height or 0,
+                    "lens_model": meta.lens_model or "",
+                    "focal_length": meta.focal_length or "",
+                    "date_taken": meta.date_taken,
+                    "camera_make": meta.camera_make or "",
+                    "camera_model": meta.camera_model or "",
+                }
+            task["db_service"].update_media_assets_metadata_batch([update])
+            return True
+        except Exception as exc:
+            logger.debug(f"元数据回填失败 {task['file_path']}: {exc}")
+            return False
+
+    def _worker(self) -> None:
+        while True:
+            with self._lock:
+                while not self._queue and not self._stopped:
+                    self._idle.wait(timeout=0.5)
+                if self._stopped and not self._queue:
+                    return
+                task = self._queue.pop(0)
+                self._busy = True
+            task["attempts"] += 1
+            success = self._process_task(task)
+            with self._lock:
+                self._busy = False
+                if success:
+                    self._pending -= 1
+                    self._completed += 1
+                elif task["attempts"] < self._max_retries:
+                    self._queue.append(task)
+                else:
+                    self._pending -= 1
+                    self._failed += 1
+                self._idle.notify_all()
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """等待队列清空（测试/关闭时使用）。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._lock:
+            while self._pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._idle.wait(timeout=min(remaining, 0.1))
+        return True
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            self._idle.notify_all()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+
+_metadata_backfill_queue = MetadataBackfillQueue()
+
+
+def get_metadata_backfill_queue() -> MetadataBackfillQueue:
+    """返回共享的元数据超时回填队列。"""
+    return _metadata_backfill_queue

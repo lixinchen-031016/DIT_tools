@@ -117,13 +117,50 @@ class RawExtractionService:
             提取结果统计
         """
         self._set_cancelled(False)
-        output = Path(output_folder)
-        output.mkdir(parents=True, exist_ok=True)
-
         jpg_files = self.scan_jpg_folder(jpg_folder)
         raw_index = self.scan_raw_folder(raw_folder)
         matches = self.match_raw_files(jpg_files, raw_index)
+        return self._extract_matches(
+            matches,
+            output_folder,
+            verify=verify,
+            algorithm=algorithm,
+            progress_callback=progress_callback,
+            include_not_found_details=True,
+        )
 
+    def extract_raw_files_streaming(
+        self,
+        matches: list[tuple[Path, Path | None]],
+        output_folder: str,
+        verify: bool = True,
+        algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        include_not_found_details: bool = False,
+    ) -> dict:
+        """流式提取 RAW 文件（与目录提取共用同一条管线，避免逻辑分叉）。"""
+        self._set_cancelled(False)
+        return self._extract_matches(
+            matches,
+            output_folder,
+            verify=verify,
+            algorithm=algorithm,
+            progress_callback=progress_callback,
+            include_not_found_details=include_not_found_details,
+        )
+
+    def _extract_matches(
+        self,
+        matches: list[tuple[Path, Path | None]],
+        output_folder: str,
+        *,
+        verify: bool,
+        algorithm: ChecksumAlgorithm,
+        progress_callback: Callable[[int, int, str], None] | None,
+        include_not_found_details: bool,
+    ) -> dict:
+        output = Path(output_folder)
+        output.mkdir(parents=True, exist_ok=True)
         total = len(matches)
         extracted = 0
         not_found = 0
@@ -146,9 +183,10 @@ class RawExtractionService:
 
             if raw_path is None:
                 not_found += 1
-                results["details"].append(
-                    {"jpg": str(jpg_path), "raw": None, "status": "not_found"}
-                )
+                if include_not_found_details:
+                    results["details"].append(
+                        {"jpg": str(jpg_path), "raw": None, "status": "not_found"}
+                    )
                 continue
 
             dest: Path | None = None
@@ -211,107 +249,6 @@ class RawExtractionService:
         logger.info(
             f"RAW提取完成: 成功 {extracted} 个, 未找到 {not_found} 个, 失败 {failed} 个"
         )
-        return results
-
-    def extract_raw_files_streaming(
-        self,
-        matches: list[tuple[Path, Path | None]],
-        output_folder: str,
-        verify: bool = True,
-        algorithm: ChecksumAlgorithm = ChecksumAlgorithm.XXHASH64,
-        progress_callback: Callable[[int, int, str], None] | None = None,
-    ) -> dict:
-        """
-        流式提取RAW文件（适合大量文件场景）
-
-        Args:
-            matches: 匹配结果列表 [(jpg_path, raw_path)]
-            output_folder: 输出文件夹
-            verify: 是否验证
-            algorithm: 校验和算法
-            progress_callback: 进度回调
-
-        Returns:
-            提取结果统计
-        """
-        self._set_cancelled(False)
-        output = Path(output_folder)
-        output.mkdir(parents=True, exist_ok=True)
-
-        total = len(matches)
-        extracted = 0
-        not_found = 0
-        failed = 0
-        results = {
-            "total_jpg": total,
-            "extracted": 0,
-            "not_found": 0,
-            "failed": 0,
-            "details": [],
-        }
-
-        for i, (jpg_path, raw_path) in enumerate(matches):
-            if self._is_cancelled():
-                break
-
-            if progress_callback:
-                progress_callback(i, total, f"处理: {jpg_path.name}")
-
-            if raw_path is None:
-                not_found += 1
-                continue
-
-            dest: Path | None = None
-            try:
-                dest = self._get_unique_dest(output, raw_path)
-
-                # 边拷贝边计算源校验和：单次读盘，替代「先哈希再拷贝」的两次读盘
-                src_checksum = self.checksum_service.copy_file_with_checksum(
-                    str(raw_path),
-                    str(dest),
-                    algorithm,
-                    cancel_check=self._is_cancelled,
-                )
-
-                if verify:
-                    verified = self.checksum_service.verify_file(
-                        str(dest),
-                        src_checksum.hash_value,
-                        algorithm,
-                        cancel_check=self._is_cancelled,
-                    )
-                    if not verified:
-                        raise OSError(f"校验和验证失败: {raw_path.name}")
-
-                extracted += 1
-                results["details"].append(
-                    {
-                        "jpg": str(jpg_path),
-                        "raw": str(raw_path),
-                        "output": str(dest),
-                        "status": "success",
-                    }
-                )
-
-            except Exception as e:
-                failed += 1
-                results["details"].append(
-                    {
-                        "jpg": str(jpg_path),
-                        "raw": str(raw_path),
-                        "status": "failed",
-                        "error": str(e),
-                    }
-                )
-                try:
-                    if dest is not None:
-                        dest.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-        results["extracted"] = extracted
-        results["not_found"] = not_found
-        results["failed"] = failed
         return results
 
     def _get_unique_dest(self, output: Path, raw_path: Path) -> Path:

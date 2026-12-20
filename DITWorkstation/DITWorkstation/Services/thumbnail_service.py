@@ -20,6 +20,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
@@ -51,12 +52,80 @@ class ThumbnailService(QObject):
         self._inflight: set[tuple[str, int]] = set()
         self._workers: dict[tuple[str, int], _ThumbnailWorker] = {}
         self._inflight_lock = threading.Lock()
+        self._generation = 0
+        self._worker_generations: dict[tuple[str, int], int] = {}
         # 视频抽帧依赖系统 ffmpeg（缺失时视频显示占位，不报错）
-        self._ffmpeg_available = shutil.which("ffmpeg") is not None
+        self._ffmpeg_path = shutil.which("ffmpeg")
+        self._ffprobe_path = shutil.which("ffprobe")
+        self._ffmpeg_available = self._ffmpeg_path is not None
+        # 限制并发视频抽帧，避免多路 ffmpeg 抢占 CPU/IO
+        self._video_semaphore = threading.BoundedSemaphore(
+            max(1, int(getattr(config, "thumbnail_video_workers", 2)))
+        )
         if not self._ffmpeg_available:
             logger.info(
                 "未检测到 ffmpeg，视频缩略图将尝试 macOS QuickLook / PyAV 备选方案"
             )
+
+    def start_generation(self) -> int:
+        """开始新的预览代次：丢弃并取消旧代次的缩略图任务。"""
+        with self._inflight_lock:
+            self._generation += 1
+            generation = self._generation
+            workers = list(self._workers.values())
+            self._workers.clear()
+            self._inflight.clear()
+            self._worker_generations.clear()
+        for worker in workers:
+            worker.cancel()
+        return generation
+
+    def cancel_all(self) -> None:
+        """取消全部排队/运行中的缩略图任务（不等待阻塞中的解码结束）。"""
+        with self._inflight_lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+            self._inflight.clear()
+            self._worker_generations.clear()
+        for worker in workers:
+            worker.cancel()
+
+    @staticmethod
+    def _probe_tool_version(tool_path: str | None) -> str:
+        if not tool_path:
+            return ""
+        try:
+            result = subprocess.run(
+                [tool_path, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            first_line = (result.stdout or result.stderr or "").splitlines()
+            return first_line[0].strip() if first_line else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def diagnose_tools(self) -> dict:
+        """返回 ffmpeg/ffprobe 依赖、版本与架构诊断信息（日志/打包冒烟使用）。"""
+        machine = platform.machine()
+        info = {
+            "platform": platform.system().lower(),
+            "arch": machine,
+            "ffmpeg": {
+                "available": self._ffmpeg_available,
+                "path": self._ffmpeg_path or "",
+                "version": self._probe_tool_version(self._ffmpeg_path),
+            },
+            "ffprobe": {
+                "available": self._ffprobe_path is not None,
+                "path": self._ffprobe_path or "",
+                "version": self._probe_tool_version(self._ffprobe_path),
+            },
+        }
+        logger.info(f"视频工具诊断: {info}")
+        return info
 
     @Slot(str, bytes)
     def _emit_thumbnail_pixmap(self, cache_key: str, data: bytes) -> None:
@@ -66,7 +135,12 @@ class ThumbnailService(QObject):
             self.thumbnail_ready.emit(cache_key, pixmap)
 
     def get_thumbnail(
-        self, cache_key: str, file_path: str, asset_type: str, size: int = SIZE_SMALL
+        self,
+        cache_key: str,
+        file_path: str,
+        asset_type: str,
+        size: int = SIZE_SMALL,
+        generation: int | None = None,
     ) -> QPixmap | None:
         """同步取缓存；未命中返回 None 并异步生成。
 
@@ -75,6 +149,7 @@ class ThumbnailService(QObject):
             file_path: 素材绝对路径
             asset_type: 素材类型（image/video/raw/audio）
             size: 目标尺寸（边长 px）
+            generation: 可选代次；小于当前代次的请求直接丢弃（快速切换选中行）
         """
         cache_file = self._cache_dir / f"{cache_key}_{size}.png"
         if cache_file.exists():
@@ -84,12 +159,19 @@ class ThumbnailService(QObject):
         # 未命中：同一素材/尺寸只允许一个后台生成任务。
         request_key = (cache_key, size)
         with self._inflight_lock:
+            if generation is not None and generation < self._generation:
+                return None
             if request_key in self._inflight:
                 return None
             while len(self._workers) >= 16:
                 oldest_key = next(iter(self._workers))
-                self._workers.pop(oldest_key).cancel()
+                self._workers.pop(oldest_key, None)
+                self._inflight.discard(oldest_key)
+                self._worker_generations.pop(oldest_key, None)
             self._inflight.add(request_key)
+            self._worker_generations[request_key] = (
+                self._generation if generation is None else generation
+            )
         worker = _ThumbnailWorker(
             self, cache_key, file_path, asset_type, size, cache_file
         )
@@ -100,6 +182,8 @@ class ThumbnailService(QObject):
         except Exception:
             with self._inflight_lock:
                 self._inflight.discard(request_key)
+                self._workers.pop(request_key, None)
+                self._worker_generations.pop(request_key, None)
             raise
         return None
 
@@ -147,8 +231,16 @@ class ThumbnailService(QObject):
             logger.info(f"缩略图缓存已清理: {removed} 个文件")
         return removed
 
-    def _generate(self, file_path: str, asset_type: str, size: int) -> bytes | None:
+    def _generate(
+        self,
+        file_path: str,
+        asset_type: str,
+        size: int,
+        cancel_check=None,
+    ) -> bytes | None:
         """实际生成 PNG bytes。失败返回 None（调用方显示占位图）。"""
+        if cancel_check is not None and cancel_check():
+            return None
         p = Path(file_path)
         if not p.exists():
             return None
@@ -157,7 +249,9 @@ class ThumbnailService(QObject):
             if ext in config.image_extensions or ext in config.raw_extensions:
                 return self._gen_image(file_path, size)
             elif ext in config.video_extensions:
-                return self._gen_video(file_path, size)
+                return self._gen_video(file_path, size, cancel_check=cancel_check)
+        except InterruptedError:
+            return None
         except Exception as e:
             logger.debug(f"缩略图生成失败 {file_path}: {e}")
         return None
@@ -288,31 +382,41 @@ class ThumbnailService(QObject):
             logger.debug(f"rawpy 解码失败 {file_path}: {e}")
             return None
 
-    def _gen_video(self, file_path: str, size: int) -> bytes | None:
-        """生成视频缩略图（PNG bytes）。
+    def _gen_video(self, file_path: str, size: int, cancel_check=None) -> bytes | None:
+        """生成视频缩略图（PNG bytes），带并发上限与可取消 subprocess。
 
         回退链（全部失败返回 None，UI 显示占位图）：
         1. ffmpeg 抽第 1 秒帧（PATH 中可用时）；
         2. macOS 系统 QuickLook（qlmanage，无第三方依赖）；
-        3. PyAV（正式依赖 av）。
+        3. PyAV（正式依赖 av，seek 到第 1 秒后解码）。
         """
-        frame = self._ffmpeg_frame(file_path, size)
-        if frame:
-            return frame
-        frame = self._qlmanage_frame(file_path, size)
-        if frame:
-            return frame
-        frame = self._av_frame(file_path, size)
-        if frame:
-            return frame
-        return None
+        self._video_semaphore.acquire()
+        try:
+            if cancel_check is not None and cancel_check():
+                return None
+            frame = self._ffmpeg_frame(file_path, size, cancel_check=cancel_check)
+            if frame:
+                return frame
+            if cancel_check is not None and cancel_check():
+                return None
+            frame = self._qlmanage_frame(file_path, size, cancel_check=cancel_check)
+            if frame:
+                return frame
+            frame = self._av_frame(file_path, size, cancel_check=cancel_check)
+            if frame:
+                return frame
+            return None
+        finally:
+            self._video_semaphore.release()
 
-    def _ffmpeg_frame(self, file_path: str, size: int) -> bytes | None:
+    def _ffmpeg_frame(
+        self, file_path: str, size: int, cancel_check=None
+    ) -> bytes | None:
         """用 ffmpeg 抽视频第 1 秒帧并缩放（PNG bytes）。"""
         if not self._ffmpeg_available:
             return None
         cmd = [
-            "ffmpeg",
+            self._ffmpeg_path or "ffmpeg",
             "-y",
             "-ss",
             "1",
@@ -329,15 +433,19 @@ class ThumbnailService(QObject):
             "pipe:1",
         ]
         try:
-            result = ThumbnailService._run_tool(cmd, timeout=15)
+            result = ThumbnailService._run_tool(
+                cmd, timeout=15, cancel_check=cancel_check
+            )
             if result is not None and result.returncode == 0 and result.stdout:
                 return result.stdout
+        except InterruptedError:
+            return None
         except OSError as e:
             logger.warning(f"ffmpeg 抽帧失败 {file_path}: {e}")
         return None
 
     @staticmethod
-    def _qlmanage_frame(file_path: str, size: int) -> bytes | None:
+    def _qlmanage_frame(file_path: str, size: int, cancel_check=None) -> bytes | None:
         """用 macOS 系统 QuickLook 生成视频缩略图（qlmanage，无需安装 ffmpeg）。
 
         qlmanage 输出与源文件同名（<basename>.png）到指定目录，
@@ -345,11 +453,14 @@ class ThumbnailService(QObject):
         """
         if platform.system() != "Darwin":
             return None
+        if cancel_check is not None and cancel_check():
+            return None
         out_dir = tempfile.mkdtemp(prefix="dit_thumb_")
         try:
             result = ThumbnailService._run_tool(
                 ["qlmanage", "-t", "-s", str(size), "-o", out_dir, file_path],
                 timeout=30,
+                cancel_check=cancel_check,
             )
             if result is None or result.returncode != 0:
                 return None
@@ -363,6 +474,8 @@ class ThumbnailService(QObject):
 
             with Image.open(png) as img:
                 return ThumbnailService._to_png(img, size)
+        except InterruptedError:
+            return None
         except OSError as e:
             logger.debug(f"QuickLook 抽帧失败 {file_path}: {e}")
             return None
@@ -370,7 +483,8 @@ class ThumbnailService(QObject):
             shutil.rmtree(out_dir, ignore_errors=True)
 
     @staticmethod
-    def _run_tool(command, timeout):
+    def _run_tool(command, timeout, cancel_check=None):
+        """运行外部抽帧工具，支持超时/取消时终止整个进程组。"""
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -378,9 +492,38 @@ class ThumbnailService(QObject):
             start_new_session=os.name != "nt",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+
+        def pump(stream, sink: list[bytes]) -> None:
+            try:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    sink.append(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        readers = [
+            threading.Thread(
+                target=pump, args=(process.stdout, stdout_chunks), daemon=True
+            ),
+            threading.Thread(
+                target=pump, args=(process.stderr, stderr_chunks), daemon=True
+            ),
+        ]
+        for reader in readers:
+            reader.start()
+
+        deadline = time.monotonic() + timeout
+
+        def kill_process() -> None:
             if os.name != "nt":
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -388,18 +531,47 @@ class ThumbnailService(QObject):
                     pass
             else:
                 process.kill()
-            process.communicate()
+
+        timed_out = False
+        cancelled = False
+        while process.poll() is None:
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                kill_process()
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                kill_process()
+                break
+            time.sleep(0.05)
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            kill_process()
+            process.wait(timeout=2)
+        for reader in readers:
+            reader.join(timeout=1)
+        if cancelled:
+            raise InterruptedError("缩略图生成已取消")
+        if timed_out:
             raise OSError("视频缩略图工具超时")
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        return subprocess.CompletedProcess(
+            command,
+            process.returncode,
+            b"".join(stdout_chunks),
+            b"".join(stderr_chunks),
+        )
 
     @staticmethod
-    def _av_frame(file_path: str, size: int) -> bytes | None:
-        """用 PyAV（正式依赖 av）解码视频首帧为缩略图。"""
+    def _av_frame(file_path: str, size: int, cancel_check=None) -> bytes | None:
+        """用 PyAV（正式依赖 av）解码视频首帧为缩略图（先 seek 到第 1 秒）。"""
         try:
             import av
         except ImportError:
             return None
         try:
+            if cancel_check is not None and cancel_check():
+                return None
             with av.open(file_path) as container:
                 stream = next(s for s in container.streams if s.type == "video")
                 try:
@@ -409,6 +581,8 @@ class ThumbnailService(QObject):
                 except (AttributeError, TypeError, ValueError, ZeroDivisionError):
                     pass
                 for frame in container.decode(stream):
+                    if cancel_check is not None and cancel_check():
+                        return None
                     img = frame.to_image()
                     break
                 else:
@@ -441,18 +615,28 @@ class _ThumbnailWorker(QRunnable):
             if self._cancelled.is_set():
                 return
             data = self._service._generate(
-                self._file_path, self._asset_type, self._size
+                self._file_path,
+                self._asset_type,
+                self._size,
+                cancel_check=self._cancelled.is_set,
             )
-            if data is None:
+            if data is None or self._cancelled.is_set():
                 return
+            request_key = (self._cache_key, self._size)
+            with self._service._inflight_lock:
+                generation = self._service._worker_generations.get(request_key)
+                if generation is not None and generation < self._service._generation:
+                    return
             # 写缓存（失败仅记日志，不影响功能）
             try:
                 self._cache_file.write_bytes(data)
             except OSError as e:
                 logger.warning(f"缩略图缓存写入失败 {self._cache_file}: {e}")
-            self._service._thumbnail_bytes_ready.emit(self._cache_key, data)
+            if not self._cancelled.is_set():
+                self._service._thumbnail_bytes_ready.emit(self._cache_key, data)
         finally:
             with self._service._inflight_lock:
                 request_key = (self._cache_key, self._size)
                 self._service._inflight.discard(request_key)
                 self._service._workers.pop(request_key, None)
+                self._service._worker_generations.pop(request_key, None)

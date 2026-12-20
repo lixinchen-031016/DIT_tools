@@ -177,6 +177,19 @@ class _WelcomePage(QWizardPage):
         intro = QLabel(_WELCOME_TEXT_PERSONAL if is_personal_mode() else _WELCOME_TEXT)
         intro.setWordWrap(True)
         layout.addWidget(intro)
+        if platform.system() == "Darwin":
+            permission_hint = QLabel(
+                "macOS 首次读取桌面/文稿/下载目录、外置存储卡或网络卷时，"
+                "系统会弹出隐私授权提示；如误点拒绝，可点击下方按钮前往"
+                "「隐私与安全性 → 文件与文件夹」重新授权。"
+            )
+            permission_hint.setWordWrap(True)
+            layout.addWidget(permission_hint)
+            privacy_btn = QPushButton("打开 macOS 隐私与安全性设置")
+            from DITWorkstation.Utils.common import open_macos_privacy_settings
+
+            privacy_btn.clicked.connect(open_macos_privacy_settings)
+            layout.addWidget(privacy_btn)
 
 
 class _CreateWorkspacePage(QWizardPage):

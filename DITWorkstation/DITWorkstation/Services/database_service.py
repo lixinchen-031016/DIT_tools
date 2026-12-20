@@ -38,7 +38,7 @@ from DITWorkstation.Services.repositories.template_repository import TemplateRep
 from DITWorkstation.Services.repositories.workspace_repository import (
     WorkspaceRepository,
 )
-from DITWorkstation.Utils import is_network_or_synced_path, logger, now_local
+from DITWorkstation.Utils import is_network_or_synced_path, logger, now_local, path_key
 
 
 def _chunked(seq, size):
@@ -84,6 +84,7 @@ class DatabaseService:
             self.db_path.exists() and self.db_path.stat().st_size > 0
         )
         self._fts_available = False
+        self._fts_uses_trigram = False
         self._init_db()
         self.workspaces = WorkspaceRepository(self)
         self.templates = TemplateRepository(self)
@@ -453,7 +454,7 @@ class DatabaseService:
                 pass
 
     # 当前数据库 schema 版本：每次结构变更 +1，并在 _migrate_db 中补充对应迁移
-    _DB_VERSION = 13
+    _DB_VERSION = 14
 
     def _migrate_db(self):
         """按 PRAGMA user_version 分版本迁移数据库。
@@ -520,6 +521,10 @@ class DatabaseService:
                 self._migrate_v13(conn)
                 self._set_user_version(conn, 13)
                 logger.info("数据库迁移完成: v13")
+            if version < 14:
+                self._migrate_v14(conn)
+                self._set_user_version(conn, 14)
+                logger.info("数据库迁移完成: v14")
 
             # FTS 创建必须晚于迁移前备份，否则备份会混入新建索引表。
             # v3 数据库若因中断或旧版本缺失索引，也在这里补建并重建一次。
@@ -1076,6 +1081,32 @@ class DatabaseService:
                 )
 
     @staticmethod
+    def _migrate_v14(conn):
+        """v14：持久化 path_key 索引；为中文检索升级 FTS5 trigram（由 _ensure_fts 处理）。"""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(media_assets)").fetchall()
+        }
+        if "path_key" not in columns:
+            conn.execute(
+                "ALTER TABLE media_assets ADD COLUMN path_key TEXT NOT NULL DEFAULT ''"
+            )
+        rows = conn.execute("SELECT asset_id, file_path FROM media_assets").fetchall()
+        updates = [(path_key(row["file_path"] or ""), row["asset_id"]) for row in rows]
+        if updates:
+            conn.executemany(
+                "UPDATE media_assets SET path_key = ? WHERE asset_id = ?", updates
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_assets_project_path_key "
+            "ON media_assets(project_id, path_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_assets_path_key "
+            "ON media_assets(path_key)"
+        )
+
+    @staticmethod
     def _fts_table_exists(conn) -> bool:
         return (
             conn.execute(
@@ -1086,23 +1117,71 @@ class DatabaseService:
         )
 
     @staticmethod
-    def _ensure_fts(conn) -> bool:
-        """创建 FTS5 索引表；系统 SQLite 未编译 FTS5 时返回 False。"""
+    def _supports_fts5_trigram(conn) -> bool:
         try:
             conn.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS media_assets_fts USING fts5("
-                "asset_id UNINDEXED, file_name, scene, shot, notes, tags, "
-                "tokenize='unicode61')"
+                "CREATE VIRTUAL TABLE temp._dit_fts_probe USING fts5(x, tokenize='trigram')"
             )
+            conn.execute("DROP TABLE temp._dit_fts_probe")
+            return True
+        except sqlite3.OperationalError:
+            return False
+
+    def _ensure_fts(self, conn) -> bool:
+        """创建 FTS5 索引表（优先 trigram 支持中文子串），不可用时回退 LIKE。
+
+        trigram tokenizer 需要 SQLite 3.34+，可在 ≥3 字符查询时直接走索引，
+        避免中文关键词一律全表 LIKE 扫描。旧库 unicode61 索引会自动重建。
+        """
+        use_trigram = self._supports_fts5_trigram(conn)
+        self._fts_uses_trigram = use_trigram
+        tokenizer = "trigram" if use_trigram else "unicode61"
+        try:
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                ("media_assets_fts",),
+            ).fetchone()
+            recreated = False
+            if existing is not None:
+                existing_sql = (existing["sql"] or "").lower()
+                if use_trigram and "trigram" not in existing_sql:
+                    conn.execute("DROP TABLE media_assets_fts")
+                    existing = None
+                    recreated = True
+            if existing is None:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE media_assets_fts USING fts5("
+                    "asset_id UNINDEXED, file_name, scene, shot, notes, tags, "
+                    f"tokenize='{tokenizer}')"
+                )
+                if recreated:
+                    conn.execute(
+                        "INSERT INTO media_assets_fts(media_assets_fts) VALUES ('rebuild')"
+                    )
             return True
         except sqlite3.OperationalError as exc:
             logger.warning(f"SQLite 未启用 FTS5，搜索回退 LIKE: {exc}")
+            self._fts_uses_trigram = False
             return False
 
-    @staticmethod
-    def _fts_query(keyword: str) -> str | None:
-        """将简单关键词转换为 FTS5 前缀查询；复杂/非 ASCII 输入走 LIKE。"""
-        if not keyword or not re.fullmatch(r"[A-Za-z0-9_ .-]+", keyword):
+    def _fts_query(self, keyword: str) -> str | None:
+        """把关键词转换为 FTS5 查询。
+
+        - trigram 模式：中文/英文均按短语子串检索（<3 字符无法命中索引，回退 LIKE）
+        - unicode61 模式：仅简单 ASCII 词支持前缀查询，其余回退 LIKE
+        """
+        if not keyword:
+            return None
+        if self._fts_uses_trigram:
+            terms = [term for term in keyword.split() if term]
+            if not terms:
+                return None
+            if any(len(term) < 3 for term in terms):
+                return None
+            return " AND ".join(
+                f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
+            )
+        if not re.fullmatch(r"[A-Za-z0-9_ .-]+", keyword):
             return None
         terms = re.findall(r"[A-Za-z0-9_]+", keyword.lower())
         return " AND ".join(f'"{term}"*' for term in terms) if terms else None
@@ -1124,6 +1203,33 @@ class DatabaseService:
                 notes or "",
                 tags or "",
             ),
+        )
+
+    def _sync_assets_fts_batch(self, conn, rows: list[tuple]) -> None:
+        """批量更新 FTS 索引，单条 executemany 替代逐行 DELETE/INSERT。"""
+        if not self._fts_available or not rows:
+            return
+        asset_ids = [row[0] for row in rows]
+        for chunk in _chunked(asset_ids, 500):
+            placeholders = ", ".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM media_assets_fts WHERE asset_id IN ({placeholders})",
+                chunk,
+            )
+        conn.executemany(
+            "INSERT INTO media_assets_fts(asset_id, file_name, scene, shot, notes, tags) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row[0],
+                    row[1] or "",
+                    row[2] or "",
+                    row[3] or "",
+                    row[4] or "",
+                    row[5] or "",
+                )
+                for row in rows
+            ],
         )
 
     def _refresh_asset_fts(self, conn, asset_id: str):
@@ -1627,6 +1733,12 @@ class DatabaseService:
         """
         return self.assets.log_id_by_path(file_path)
 
+    def get_asset_log_ids_by_paths(
+        self, file_paths: list[str]
+    ) -> dict[str, str | None]:
+        """批量按路径查询素材关联的 log_id（path_key 索引），消除 N+1 查询。"""
+        return self.assets.log_ids_by_paths(file_paths)
+
     def asset_exists_by_checksum(self, project_id: str, checksum_value: str) -> bool:
         """按校验和查重"""
         return self.assets.exists_by_checksum(project_id, checksum_value)
@@ -2064,6 +2176,10 @@ class DatabaseService:
     def clear_checksum_cache(self) -> None:
         self.checksum_cache.clear()
 
+    def put_checksum_cache_many(self, entries: list[tuple], limit: int) -> int:
+        """批量写入校验和持久化缓存（后台批量刷盘使用）。"""
+        return self.checksum_cache.put_many(entries, limit)
+
     def count_checksum_cache(self) -> int:
         return self.checksum_cache.count()
 
@@ -2118,6 +2234,20 @@ class DatabaseService:
     def get_backup_manifest(self, job_id: str) -> dict | None:
         """读取已提交或未完成作业的严格交付清单及其状态。"""
         return self.backup_jobs.get_manifest(job_id)
+
+    def get_backup_manifest_page(
+        self, job_id: str, *, offset: int = 0, limit: int = 500
+    ) -> dict | None:
+        """按需分页读取 manifest 中的文件/副本条目，避免 UI 一次加载全部。"""
+        return self.backup_jobs.get_manifest_page(job_id, offset=offset, limit=limit)
+
+    def get_backup_manifest_summary(self, job_id: str) -> dict | None:
+        """读取 manifest 摘要（不反序列化完整 JSON）。"""
+        return self.backup_jobs.get_manifest_summary(job_id)
+
+    def iter_backup_manifest_files(self, job_id: str, batch_size: int = 500):
+        """流式读取 manifest 文件行。"""
+        return self.backup_jobs.iter_manifest_files(job_id, batch_size=batch_size)
 
     def commit_backup_manifest(self, job_id: str) -> bool:
         """确认所有文件副本均已校验并持久化后提交严格交付清单。"""

@@ -190,7 +190,10 @@ def test_file_manager_uses_native_path_and_command(
     assert common.open_in_file_manager(str(target))
     assert calls[0][0] == program
     if platform_name == "win32":
-        assert calls[0][1] == f"/select,{target}"
+        assert calls[0][1] == f'/select,"{target}"'
+    elif platform_name == "darwin":
+        # macOS 使用 open -R 在 Finder 中精确选中文件
+        assert calls[0][1:3] == ["-R", str(target)]
     else:
         assert calls[0][1] == str(tmp_path)
 

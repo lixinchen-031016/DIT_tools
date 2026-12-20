@@ -106,6 +106,7 @@ BACKUP_TEMPLATE_FIELDS = field_registry(
 )
 MEDIA_ASSET_FIELDS = field_registry(
     "file_path",
+    "path_key",
     "file_name",
     "file_size",
     "file_type",

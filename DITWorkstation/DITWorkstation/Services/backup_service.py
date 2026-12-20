@@ -34,6 +34,7 @@ from DITWorkstation.Utils import (
 )
 from DITWorkstation.Utils.common import (
     contained_path,
+    copy_file_metadata,
     local_path,
     normalize_name_key,
     portable_relative_path,
@@ -156,7 +157,9 @@ class BackupService:
                 if len(mapping_samples) < 10:
                     mapping_samples.append(info)
         if mapping_count:
-            logger.warning(f"备份文件名跨平台映射 {mapping_count} 个，示例: {mapping_samples}")
+            logger.warning(
+                f"备份文件名跨平台映射 {mapping_count} 个，示例: {mapping_samples}"
+            )
         return files
 
     @staticmethod
@@ -661,7 +664,8 @@ class BackupService:
 
         persist_callback = self._throttled_persist_callback(job, project_id)
         progress_callback = self._throttled_progress_callback(progress_callback)
-        self._copy_to_targets_single_read(
+        self._run_with_batched_checksum_cache(
+            self._copy_to_targets_single_read,
             source,
             files,
             job.targets,
@@ -902,7 +906,8 @@ class BackupService:
 
         if active_targets and files_to_retry:
             progress_callback = self._throttled_progress_callback(progress_callback)
-            self._copy_to_targets_single_read(
+            self._run_with_batched_checksum_cache(
+                self._copy_to_targets_single_read,
                 Path(job.source_path),
                 list(files_to_retry.values()),
                 active_targets,
@@ -997,6 +1002,23 @@ class BackupService:
             callback(target_path, progress, message)
 
         return emit
+
+    def _run_with_batched_checksum_cache(self, func, *args, **kwargs):
+        """批量备份期间将校验和缓存写入合并到后台批处理，结束后统一刷盘。"""
+        defer = getattr(self.checksum_service, "defer_persistent_cache", None)
+        try:
+            if callable(defer):
+                from typing import Any, cast
+
+                with cast(Any, defer()):
+                    return func(*args, **kwargs)
+            return func(*args, **kwargs)
+        finally:
+            flush = getattr(
+                self.checksum_service, "flush_pending_persistent_cache", None
+            )
+            if callable(flush):
+                flush()
 
     def _copy_to_targets_single_read(
         self,
@@ -1170,6 +1192,10 @@ class BackupService:
                     )
                 )
                 file_info["checksum"] = checksum.hash_value
+                for target_path, (staged, _destination, _exists) in staging.items():
+                    if write_errors.get(str(staged)) is None:
+                        # 保留时间/权限/ACL/扩展属性（Finder 标签、资源分支）
+                        copy_file_metadata(source_file, staged)
                 if persist_callback:
                     for target_path, (staged, _destination, _exists) in staging.items():
                         if write_errors.get(str(staged)) is not None:
@@ -1579,6 +1605,7 @@ class BackupService:
                 )
                 # 该值随任务快照持久化，供未来的增量判定及交付报告使用。
                 file_info["checksum"] = source_checksum.hash_value
+                copy_file_metadata(src_file, staging)
                 checksum_time = time.time()
 
                 if verify:

@@ -7,14 +7,60 @@
 
 import os
 import platform
+import plistlib
 import string
+import subprocess
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QFileSystemWatcher, QObject, QTimer, Signal
 
 from DITWorkstation.Utils import logger
 from DITWorkstation.Utils.common import is_network_or_synced_path
+
+CAMERA_MARKER_DIRS = ("DCIM", "AVCHD", "PRIVATE", "M4ROOT")
+
+
+def has_camera_markers(path: str) -> bool:
+    """检查卷顶层是否存在相机/摄像机目录结构。"""
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.upper() in CAMERA_MARKER_DIRS and entry.is_dir(
+                    follow_symlinks=False
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def is_removable_volume(path: str) -> bool | None:
+    """macOS：查询 DiskArbitration 属性判断卷是否为可移动/外置设备。
+
+    返回 True/False；非 macOS、非 /Volumes 路径或查询失败返回 None（未知）。
+    使用 diskutil 在后台线程查询，避免轮询/事件线程阻塞。
+    """
+    if platform.system() != "Darwin":
+        return None
+    try:
+        if Path(path).parent != Path("/Volumes"):
+            return None
+        result = subprocess.run(
+            ["diskutil", "info", "-plist", path],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout:
+            return None
+        info = plistlib.loads(result.stdout)
+        value = info.get("RemovableMediaOrExternalDevice")
+        if isinstance(value, bool):
+            return value
+    except (OSError, plistlib.InvalidFileException, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def list_volume_roots() -> list:
@@ -77,10 +123,26 @@ def looks_like_card(path: str) -> bool:
         media_count = 0
         with os.scandir(root) as entries:
             for entry in entries:
-                if entry.name.upper() in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT") and entry.is_dir(follow_symlinks=False):
+                if entry.name.upper() in (
+                    "DCIM",
+                    "AVCHD",
+                    "PRIVATE",
+                    "M4ROOT",
+                ) and entry.is_dir(follow_symlinks=False):
                     return True
-                if entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in {
-                    ".jpg", ".jpeg", ".png", ".mp4", ".mov", ".mxf", ".cr2", ".cr3", ".arw", ".nef"
+                if entry.is_file(follow_symlinks=False) and Path(
+                    entry.name
+                ).suffix.lower() in {
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                    ".mp4",
+                    ".mov",
+                    ".mxf",
+                    ".cr2",
+                    ".cr3",
+                    ".arw",
+                    ".nef",
                 }:
                     media_count += 1
                     if media_count >= 3:
@@ -102,20 +164,80 @@ class VolumeMonitor(QObject):
         self._known = set()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._poll_lock = threading.Lock()
+        self._watcher: QFileSystemWatcher | None = None
+        self._debounce_timer: QTimer | None = None
+        self._debounce_ms = 500
+        self._pending_event_poll = False
 
     def start(self):
-        """启动监听。启动时已存在的卷不触发挂载事件（避免启动即跳转）。"""
+        """启动监听。启动时已存在的卷不触发挂载事件（避免启动即跳转）。
+
+        macOS 额外监听 /Volumes 目录变更事件并防抖，事件触发后台立即补扫；
+        同时保留低频轮询兜底（休眠唤醒/事件丢失）。
+        """
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
+        if (
+            platform.system() == "Darwin"
+            and Path("/Volumes").is_dir()
+            and QCoreApplication.instance() is not None
+        ):
+            try:
+                if self._watcher is None:
+                    self._watcher = QFileSystemWatcher(self)
+                    self._watcher.directoryChanged.connect(self._on_volumes_changed)
+                if "/Volumes" not in self._watcher.directories():
+                    self._watcher.addPath("/Volumes")
+                if self._debounce_timer is None:
+                    self._debounce_timer = QTimer(self)
+                    self._debounce_timer.setSingleShot(True)
+                    self._debounce_timer.setInterval(self._debounce_ms)
+                    self._debounce_timer.timeout.connect(self._trigger_background_poll)
+            except (RuntimeError, OSError) as exc:
+                logger.debug(f"初始化 /Volumes 文件系统监听失败，退回轮询: {exc}")
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop_event.set()
+        if self._watcher is not None:
+            try:
+                self._watcher.removePaths(self._watcher.directories())
+            except (RuntimeError, OSError):
+                pass
+            self._watcher = None
+        if self._debounce_timer is not None:
+            self._debounce_timer.stop()
+            self._debounce_timer = None
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
         self._thread = None
+
+    def _on_volumes_changed(self, _path: str = ""):
+        """文件系统事件防抖：短时间多次挂载/卸载事件合并为一次后台扫描。"""
+        if self._debounce_timer is not None:
+            self._debounce_timer.start()
+        else:
+            self._trigger_background_poll()
+
+    def _trigger_background_poll(self):
+        with self._poll_lock:
+            if self._pending_event_poll:
+                return
+            self._pending_event_poll = True
+
+        def runner() -> None:
+            try:
+                self._poll()
+            finally:
+                with self._poll_lock:
+                    self._pending_event_poll = False
+
+        threading.Thread(
+            target=runner, name="dit-volume-event-poll", daemon=True
+        ).start()
 
     def _poll_loop(self):
         try:
@@ -126,19 +248,29 @@ class VolumeMonitor(QObject):
             self._poll()
 
     def _poll(self):
-        try:
-            current = set(list_volume_roots())
-        except OSError as exc:
-            logger.warning(f"枚举挂载卷失败，保留上次状态: {exc}")
-            return
-        if not current and self._known:
-            # 保守处理空枚举瞬态，避免导致所有挂载设备重复触发。
-            logger.warning("挂载卷列表暂时为空，保留上次已知状态")
-            return
-        for path in sorted(current - self._known):
-            if looks_like_card(path):
-                logger.info(f"检测到存储卡: {path}")
-                self.volume_mounted.emit(path)
-        for path in sorted(self._known - current):
+        with self._poll_lock:
+            try:
+                current = set(list_volume_roots())
+            except OSError as exc:
+                logger.warning(f"枚举挂载卷失败，保留上次状态: {exc}")
+                return
+            if not current and self._known:
+                # 保守处理空枚举瞬态，避免导致所有挂载设备重复触发。
+                logger.warning("挂载卷列表暂时为空，保留上次已知状态")
+                return
+            new_paths = sorted(current - self._known)
+            removed_paths = sorted(self._known - current)
+            self._known = current
+        for path in new_paths:
+            if not looks_like_card(path):
+                continue
+            if platform.system() == "Darwin" and not has_camera_markers(path):
+                removable = is_removable_volume(path)
+                if removable is False:
+                    # 大容量外置固定硬盘默认不自动全盘扫描
+                    logger.info(f"跳过非可移动外置卷自动识别: {path}")
+                    continue
+            logger.info(f"检测到存储卡: {path}")
+            self.volume_mounted.emit(path)
+        for path in removed_paths:
             self.volume_unmounted.emit(path)
-        self._known = current

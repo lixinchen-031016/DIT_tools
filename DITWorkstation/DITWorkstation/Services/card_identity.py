@@ -52,8 +52,7 @@ def key_directories(root: Path) -> list[str]:
             return sorted(
                 entry.name
                 for entry in entries
-                if entry.name.upper()
-                in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT", "MISC")
+                if entry.name.upper() in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT", "MISC")
                 and entry.is_dir(follow_symlinks=False)
             )
     except (OSError, PermissionError):

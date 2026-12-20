@@ -502,6 +502,66 @@ class SettingsDialog(QDialog):
         integrity_layout.addWidget(integrity_hint)
         verify_page.addWidget(integrity_group)
 
+        # ===== TB 级导入性能与持久化档位 =====
+        performance_group = QGroupBox("⚡ TB 级导入与缓存")
+        performance_form = QFormLayout(performance_group)
+        performance_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.persistence_mode_combo = QComboBox()
+        self.persistence_mode_combo.addItem("快速（不逐文件 fsync）", "fast")
+        self.persistence_mode_combo.addItem("标准（按批/周期刷盘）", "standard")
+        self.persistence_mode_combo.addItem("严格（逐文件 fsync）", "strict")
+        idx = self.persistence_mode_combo.findData(config.import_persistence_mode)
+        if idx >= 0:
+            self.persistence_mode_combo.setCurrentIndex(idx)
+        self.persistence_mode_combo.currentIndexChanged.connect(
+            lambda _: save_app_settings(
+                import_persistence_mode=self.persistence_mode_combo.currentData()
+            )
+        )
+        performance_form.addRow("导入持久化档位:", self.persistence_mode_combo)
+
+        self.metadata_mode_combo = QComboBox()
+        self.metadata_mode_combo.addItem("快速登记（仅文件信息）", "fast")
+        self.metadata_mode_combo.addItem("标准（同步解析 + 超时保护）", "standard")
+        self.metadata_mode_combo.addItem("完整（超时后后台回填队列）", "full")
+        idx = self.metadata_mode_combo.findData(config.import_metadata_mode)
+        if idx >= 0:
+            self.metadata_mode_combo.setCurrentIndex(idx)
+        self.metadata_mode_combo.currentIndexChanged.connect(
+            lambda _: save_app_settings(
+                import_metadata_mode=self.metadata_mode_combo.currentData()
+            )
+        )
+        performance_form.addRow("元数据登记模式:", self.metadata_mode_combo)
+
+        self.import_page_size_spin = QSpinBox()
+        self.import_page_size_spin.setRange(1000, 100000)
+        self.import_page_size_spin.setSingleStep(1000)
+        self.import_page_size_spin.setValue(int(config.import_page_size))
+        self.import_page_size_spin.valueChanged.connect(
+            lambda value: save_app_settings(import_page_size=value)
+        )
+        performance_form.addRow("导入列表每页条数:", self.import_page_size_spin)
+
+        self.thumbnail_video_workers_spin = QSpinBox()
+        self.thumbnail_video_workers_spin.setRange(1, 8)
+        self.thumbnail_video_workers_spin.setValue(int(config.thumbnail_video_workers))
+        self.thumbnail_video_workers_spin.valueChanged.connect(
+            lambda value: save_app_settings(thumbnail_video_workers=value)
+        )
+        performance_form.addRow("视频缩略图并发:", self.thumbnail_video_workers_spin)
+
+        performance_hint = QLabel(
+            "严格档位最安全但逐文件 fsync 较慢；10 万级以上素材建议标准档位，"
+            "导入完成批量落盘。"
+        )
+        performance_hint.setWordWrap(True)
+        performance_hint.setStyleSheet(
+            f"color: {COLOR.TEXT_SECONDARY}; font-size: {FONT_SIZE.SM}px;"
+        )
+        performance_form.addRow(performance_hint)
+        advanced_page.addWidget(performance_group)
+
         settings_io_group = QGroupBox("设置迁移")
         settings_io_layout = QHBoxLayout(settings_io_group)
         settings_io_hint = QLabel("导入的设置将在重启应用后生效")

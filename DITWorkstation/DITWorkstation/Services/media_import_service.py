@@ -6,18 +6,20 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from DITWorkstation.App import config
 from DITWorkstation.Models import AssetType, ChecksumAlgorithm, MediaAsset
 from DITWorkstation.Services.checksum_service import ChecksumService
 from DITWorkstation.Services.database_service import DatabaseService
+from DITWorkstation.Services.metadata_service import get_metadata_backfill_queue
 from DITWorkstation.Utils import (
+    find_overwrite_conflicts,
     get_checksum_service,
     get_metadata_service,
     logger,
@@ -25,6 +27,8 @@ from DITWorkstation.Utils import (
     now_local,
 )
 from DITWorkstation.Utils.common import (
+    apply_macos_storage_exclusions,
+    copy_file_metadata,
     ensure_user_writable,
     file_created_timestamp,
     path_key,
@@ -32,6 +36,16 @@ from DITWorkstation.Utils.common import (
     sanitize_filename,
 )
 from DITWorkstation.Utils.scanner import iter_scan_file_stats
+
+
+class _NullContext:
+    """当校验和服务不支持批量缓存上下文时的占位上下文管理器。"""
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
 
 class MediaImportService:
@@ -104,6 +118,10 @@ class MediaImportService:
         include_audio: bool = False,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, float, str], None] | None = None,
+        cloud_placeholders: list[str] | None = None,
+        batch_callback: Callable[[list[tuple[Path, os.stat_result]]], None]
+        | None = None,
+        batch_size: int | None = None,
     ) -> tuple[list[Path], dict[str, tuple[int, float]]]:
         """
         扫描文件夹中的媒体文件
@@ -136,6 +154,7 @@ class MediaImportService:
         if not extensions:
             return [], {}
 
+        placeholders = cloud_placeholders if cloud_placeholders is not None else []
         media_files = []
         metadata = {}
         for file_path, item_stat in iter_scan_file_stats(
@@ -144,11 +163,17 @@ class MediaImportService:
             recursive=recursive,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
+            cloud_placeholder_callback=placeholders.append,
+            batch_callback=batch_callback,
+            batch_size=batch_size or config.scan_batch_size,
         ):
             media_files.append(file_path)
             metadata[str(file_path)] = (item_stat.st_size, item_stat.st_mtime)
 
-        logger.info(f"扫描文件夹完成: {folder}, 发现 {len(media_files)} 个媒体文件")
+        logger.info(
+            f"扫描文件夹完成: {folder}, 发现 {len(media_files)} 个媒体文件"
+            + (f", 跳过云占位 {len(placeholders)} 个" if placeholders else "")
+        )
         return media_files, metadata
 
     def scan_multiple_folders(
@@ -198,6 +223,101 @@ class MediaImportService:
             "asset_type": asset_type.value,
         }
 
+    def preflight_import(
+        self,
+        file_paths: list[str],
+        *,
+        copy_to_workspace: bool,
+        workspace_dir: str | None = None,
+        source_root: str | None = None,
+    ) -> dict:
+        """后台预检：目标冲突、空间、FAT32 单文件上限、源/目标嵌套关系。
+
+        不触碰 Qt，可在后台线程安全执行。返回统一结构供 UI 提示。
+        """
+        total_size = 0
+        oversized = False
+        for file_path in file_paths:
+            try:
+                size = os.path.getsize(file_path)
+            except OSError:
+                size = 0
+            total_size += size
+            if size > 4 * 1024**3 - 1:
+                oversized = True
+        result = {
+            "ok": True,
+            "error_code": "",
+            "error": "",
+            "warning": "",
+            "total_size": total_size,
+            "oversized": oversized,
+            "conflicts": [],
+            "free_space": None,
+        }
+        if not copy_to_workspace:
+            return result
+        if not workspace_dir:
+            result.update(
+                ok=False,
+                error_code="missing_workspace",
+                error="请先选择项目/工作区",
+            )
+            return result
+        target_root = Path(workspace_dir).expanduser()
+        if source_root:
+            try:
+                if target_root.absolute().is_relative_to(
+                    Path(source_root).expanduser().absolute()
+                ):
+                    result.update(
+                        ok=False,
+                        error_code="target_inside_source",
+                        error="复制目标位于源目录中。请把目标目录移到源目录之外。",
+                    )
+                    return result
+            except OSError:
+                pass
+        if oversized:
+            try:
+                from DITWorkstation.Services.backup_service import BackupService
+
+                if BackupService._is_fat32_path(str(target_root)):
+                    result.update(
+                        ok=False,
+                        error_code="fat32_oversize",
+                        error="目标卷使用 FAT32，无法保存大于 4 GiB 的单个文件。",
+                    )
+                    return result
+            except OSError:
+                pass
+        try:
+            usage_path = target_root if target_root.exists() else target_root.parent
+            free = shutil.disk_usage(usage_path).free
+            result["free_space"] = free
+            if free < total_size:
+                from DITWorkstation.Utils import format_size
+
+                result.update(
+                    ok=False,
+                    error_code="insufficient_space",
+                    error=f"目标剩余空间不足。需要 {format_size(total_size)}。",
+                )
+                return result
+        except OSError as exc:
+            result["warning"] = f"无法预检目标剩余空间: {exc}"
+        try:
+            source_names = [Path(p).name for p in file_paths]
+            conflicts = find_overwrite_conflicts(source_names, [workspace_dir])
+            if conflicts:
+                names = next(iter(conflicts.values()))
+                result["conflicts"] = names
+        except Exception as exc:
+            result["warning"] = (
+                result["warning"] + "；" if result["warning"] else ""
+            ) + f"覆盖冲突检测失败: {exc}"
+        return result
+
     def import_assets(
         self,
         project_id: str,
@@ -212,6 +332,10 @@ class MediaImportService:
         shot: str = "",
         progress_callback: Callable[[str, float, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        persistence_mode: str | None = None,
+        metadata_mode: str | None = None,
+        metadata_timeout: float | None = None,
+        byte_progress_callback: Callable[[int, int, float], None] | None = None,
     ) -> dict:
         """
         导入素材到项目
@@ -228,6 +352,10 @@ class MediaImportService:
             shot: 镜头号（可选，关联日志后自动填充）
             progress_callback: 进度回调 (target, progress, message)
             cancel_check: 取消检查回调，返回 True 时中断导入
+            persistence_mode: 持久化档位 fast/standard/strict
+            metadata_mode: 元数据模式 fast/standard/full
+            metadata_timeout: 单文件元数据读取超时秒数
+            byte_progress_callback: 字节级进度回调 (done_bytes, total_bytes, MB/s)
 
         Returns:
             导入结果统计
@@ -237,6 +365,14 @@ class MediaImportService:
         - 并行处理：元数据/校验和读取使用线程池（config.max_import_workers），
           大卡导入时显著缩短耗时；单文件失败不影响其余文件
         """
+        started_at = time.perf_counter()
+        effective_persistence = persistence_mode or config.import_persistence_mode
+        effective_metadata_mode = metadata_mode or config.import_metadata_mode
+        effective_metadata_timeout = (
+            config.metadata_read_timeout_seconds
+            if metadata_timeout is None
+            else metadata_timeout
+        )
         total = len(file_paths)
         if total == 0:
             return {
@@ -247,6 +383,52 @@ class MediaImportService:
                 "cancelled": False,
                 "details": [],
             }
+
+        total_bytes = 0
+        for candidate in file_paths:
+            try:
+                if os.path.isfile(candidate):
+                    total_bytes += os.path.getsize(candidate)
+            except OSError:
+                pass
+        byte_state = {"done": 0, "last_emit": 0.0, "max": total_bytes}
+        byte_lock = threading.Lock()
+
+        def _report_bytes(delta: int) -> None:
+            if byte_progress_callback is None or total_bytes <= 0 or delta <= 0:
+                return
+            callback = None
+            with byte_lock:
+                new_done = min(total_bytes, byte_state["done"] + delta)
+                if new_done <= byte_state["done"]:
+                    return
+                byte_state["done"] = new_done
+                now = time.monotonic()
+                if new_done >= total_bytes or now - byte_state["last_emit"] >= 0.08:
+                    byte_state["last_emit"] = now
+                    elapsed = max(0.001, time.perf_counter() - started_at)
+                    callback = byte_progress_callback
+                    speed = (new_done / (1024 * 1024)) / elapsed
+                    done_snapshot = new_done
+            if callback is not None:
+                callback(done_snapshot, total_bytes, speed)
+
+        metadata_queued = 0
+        metadata_lock = threading.Lock()
+
+        def _on_metadata_timeout(asset_id: str, file_path: str, asset_type: str):
+            nonlocal metadata_queued
+            with metadata_lock:
+                metadata_queued += 1
+            logger.warning(f"元数据读取超时，已加入后台回填队列: {file_path}")
+            get_metadata_backfill_queue().enqueue(
+                project_id=project_id,
+                asset_id=asset_id,
+                file_path=file_path,
+                asset_type=asset_type,
+                db_service=self.db_service,
+                timeout=max(1.0, effective_metadata_timeout),
+            )
 
         # 批量查重：一次查询拿回全部已存在路径（N+1 优化）；用平台路径比较键
         # （Windows normcase 忽略大小写）避免仅大小写不同的路径重复入库。
@@ -333,11 +515,35 @@ class MediaImportService:
                             raise ValueError("复制模式需要指定工作区目录")
                         # workspace_dir 已由调用方构造为完整目标目录（含项目名），
                         # 此处只做复制，不再拼接项目名（避免重复嵌套）。
-                        dest_path, copied_checksum = self._copy_to_workspace_with_checksum(
-                            path,
-                            workspace_dir,
-                            source_root=source_root,
-                            compute_checksum=compute_checksum,
+                        source_size = 0
+                        try:
+                            source_size = path.stat().st_size
+                        except OSError:
+                            pass
+                        copy_progress_state = {"added": 0}
+
+                        def _on_copy_progress(
+                            fraction: float, _size=source_size
+                        ) -> None:
+                            target_bytes = int(_size * max(0.0, min(1.0, fraction)))
+                            delta = target_bytes - copy_progress_state["added"]
+                            if delta > 0:
+                                copy_progress_state["added"] = target_bytes
+                                _report_bytes(delta)
+
+                        dest_path, copied_checksum = (
+                            self._copy_to_workspace_with_checksum(
+                                path,
+                                workspace_dir,
+                                source_root=source_root,
+                                compute_checksum=compute_checksum,
+                                persistence_mode=effective_persistence,
+                                progress_callback=(
+                                    _on_copy_progress
+                                    if byte_progress_callback
+                                    else None
+                                ),
+                            )
                         )
                         final_path = str(dest_path)
                         is_copy = True
@@ -371,7 +577,19 @@ class MediaImportService:
                             if is_copy and copied_checksum is not None
                             else None
                         ),
+                        metadata_mode=effective_metadata_mode,
+                        metadata_timeout=effective_metadata_timeout,
+                        metadata_timeout_callback=_on_metadata_timeout,
                     )
+                    if copy_to_workspace:
+                        added = copy_progress_state.get("added", 0)
+                        if source_size > added:
+                            _report_bytes(source_size - added)
+                    else:
+                        try:
+                            _report_bytes(path.stat().st_size)
+                        except OSError:
+                            pass
                     detail: dict[str, Any] = {
                         "path": file_path,
                         "status": "imported",
@@ -400,69 +618,98 @@ class MediaImportService:
         file_iterator = iter(file_paths)
         futures = {}
         processed = 0
+        max_queue_depth = 0
+        defer_persist = getattr(self.checksum_service, "defer_persistent_cache", None)
+        if callable(defer_persist):
+            from typing import Any, cast
+
+            persist_context = cast(Any, defer_persist())
+        else:
+            persist_context = _NullContext()
 
         def submit_until_full() -> None:
+            nonlocal max_queue_depth
             while len(futures) < pending_limit:
                 try:
                     file_path = next(file_iterator)
                 except StopIteration:
                     return
                 futures[pool.submit(_import_one, file_path)] = file_path
+            max_queue_depth = max(max_queue_depth, len(futures))
 
         try:
-            submit_until_full()
-            while futures:
-                done, _ = wait(futures, return_when=FIRST_COMPLETED)
-                for future in done:
-                    futures.pop(future)
-                    if future.cancelled():
-                        continue
-                    status, detail, asset = future.result()
-                    processed += 1
-                    if status == "imported":
-                        imported += 1
-                        if len(details) < 200:
-                            details.append(detail)
-                        if asset is not None:
-                            assets.append(asset)
-                            if len(assets) >= 1000:
-                                flush_assets()
-                        mapping = detail.get("name_mapping")
-                        if mapping is not None:
-                            name_mapping_count += 1
-                            if len(name_mappings) < 20:
-                                name_mappings.append(mapping)
-                            if len(name_mapping_samples) < 5:
-                                name_mapping_samples.append(mapping)
-                    elif status == "skipped":
-                        skipped += 1
-                    elif status == "failed":
-                        failed += 1
-                        if len(details) < 200:
-                            details.append(detail)
-                    else:  # cancelled
+            with persist_context:
+                submit_until_full()
+                while futures:
+                    done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        futures.pop(future)
+                        if future.cancelled():
+                            continue
+                        status, detail, asset = future.result()
+                        processed += 1
+                        if status == "imported":
+                            imported += 1
+                            if len(details) < 200:
+                                details.append(detail)
+                            if asset is not None:
+                                assets.append(asset)
+                                if len(assets) >= 1000:
+                                    flush_assets()
+                            mapping = detail.get("name_mapping")
+                            if mapping is not None:
+                                name_mapping_count += 1
+                                if len(name_mappings) < 20:
+                                    name_mappings.append(mapping)
+                                if len(name_mapping_samples) < 5:
+                                    name_mapping_samples.append(mapping)
+                        elif status == "skipped":
+                            skipped += 1
+                        elif status == "failed":
+                            failed += 1
+                            if len(details) < 200:
+                                details.append(detail)
+                        else:  # cancelled
+                            cancelled = True
+
+                        if progress_callback and total > 0:
+                            progress_callback(
+                                "import",
+                                processed / total,
+                                f"处理: {Path(detail['path']).name}",
+                            )
+
+                    if cancelled or (cancel_check and cancel_check()):
                         cancelled = True
-
-                    if progress_callback and total > 0:
-                        progress_callback(
-                            "import",
-                            processed / total,
-                            f"处理: {Path(detail['path']).name}",
-                        )
-
-                if cancelled or (cancel_check and cancel_check()):
-                    cancelled = True
-                    for future in futures:
-                        future.cancel()
-                else:
-                    submit_until_full()
-                if len(assets) >= 1000:
-                    flush_assets()
+                        for future in futures:
+                            future.cancel()
+                    else:
+                        submit_until_full()
+                    if len(assets) >= 1000:
+                        flush_assets()
         finally:
             # 等待已开始的文件操作收敛，避免数据库批量登记先于复制任务结束。
             pool.shutdown(wait=True, cancel_futures=True)
+            flush_cache = getattr(
+                self.checksum_service, "flush_pending_persistent_cache", None
+            )
+            if callable(flush_cache):
+                flush_cache()
 
         flush_assets()
+        if byte_progress_callback is not None and total_bytes > 0:
+            remaining = total_bytes - byte_state["done"]
+            if remaining > 0:
+                _report_bytes(remaining)
+            if byte_state["done"] < total_bytes:
+                elapsed_all = max(0.001, time.perf_counter() - started_at)
+                byte_progress_callback(
+                    total_bytes,
+                    total_bytes,
+                    (total_bytes / (1024 * 1024)) / elapsed_all,
+                )
+        elapsed_seconds = max(0.001, time.perf_counter() - started_at)
+        throughput_mbps = (total_bytes / (1024 * 1024)) / elapsed_seconds
 
         result = {
             "total": total,
@@ -473,6 +720,16 @@ class MediaImportService:
             "details": details,
             "name_mappings": name_mappings,
             "name_mapping_count": name_mapping_count,
+            "metadata_queued": metadata_queued,
+            "metrics": {
+                "elapsed_seconds": round(elapsed_seconds, 4),
+                "total_bytes": total_bytes,
+                "throughput_mbps": round(throughput_mbps, 2),
+                "queue_depth_max": max_queue_depth,
+                "worker_count": worker_count,
+                "persistence_mode": effective_persistence,
+                "metadata_mode": effective_metadata_mode,
+            },
         }
 
         # 操作审计：记录本次导入结果（失败不影响导入本身）
@@ -515,6 +772,9 @@ class MediaImportService:
         shot: str = "",
         cancel_check: Callable[[], bool] | None = None,
         checksum_override: str | None = None,
+        metadata_mode: str | None = None,
+        metadata_timeout: float | None = None,
+        metadata_timeout_callback: Callable[[str, str, str], None] | None = None,
     ) -> MediaAsset:
         """
         创建素材资产对象
@@ -530,6 +790,9 @@ class MediaImportService:
             scene: 场景号
             shot: 镜头号
             cancel_check: 取消检查回调（透传给校验和计算，返回 True 时中断）
+            metadata_mode: fast（仅文件信息）/ standard / full
+            metadata_timeout: 元数据读取超时（秒）
+            metadata_timeout_callback: 超时后入队回调 (asset_id, path, asset_type)
 
         Returns:
             MediaAsset 对象
@@ -537,6 +800,8 @@ class MediaImportService:
         path = Path(file_path)
         stat = path.stat()
         asset_type = self.classify_media_type(file_path)
+        asset_id = str(uuid.uuid4())
+        effective_metadata_mode = metadata_mode or config.import_metadata_mode
 
         checksum_value = ""
         if compute_checksum and checksum_override is not None:
@@ -557,11 +822,21 @@ class MediaImportService:
         camera_make = ""
         camera_model = ""
         video_metadata = ""
+        timeout = (
+            config.metadata_read_timeout_seconds
+            if metadata_timeout is None
+            else metadata_timeout
+        )
+        should_read_metadata = read_metadata and effective_metadata_mode != "fast"
 
         # 图片/RAW 读取 EXIF
-        if read_metadata and asset_type in (AssetType.IMAGE, AssetType.RAW):
+        if should_read_metadata and asset_type in (AssetType.IMAGE, AssetType.RAW):
             try:
-                meta = self.metadata_service.read_metadata(file_path)
+                meta = (
+                    self.metadata_service.read_metadata_with_timeout(file_path, timeout)
+                    if timeout > 0
+                    else self.metadata_service.read_metadata(file_path)
+                )
                 width = meta.width or 0
                 height = meta.height or 0
                 lens_model = meta.lens_model or ""
@@ -569,13 +844,22 @@ class MediaImportService:
                 date_taken = meta.date_taken
                 camera_make = meta.camera_make or ""
                 camera_model = meta.camera_model or ""
+            except TimeoutError:
+                if metadata_timeout_callback is not None:
+                    metadata_timeout_callback(asset_id, file_path, asset_type.value)
             except Exception as e:
                 logger.debug(f"读取元数据失败 {file_path}: {e}")
 
         # 视频读取元数据
-        if read_metadata and asset_type == AssetType.VIDEO:
+        if should_read_metadata and asset_type == AssetType.VIDEO:
             try:
-                vm = self.metadata_service.read_video_metadata(file_path)
+                vm = (
+                    self.metadata_service.read_video_metadata_with_timeout(
+                        file_path, timeout
+                    )
+                    if timeout > 0
+                    else self.metadata_service.read_video_metadata(file_path)
+                )
                 width = vm.width or 0
                 height = vm.height or 0
                 duration_seconds = vm.duration_seconds or 0.0
@@ -588,11 +872,14 @@ class MediaImportService:
                         "audio_sample_rate": vm.audio_sample_rate,
                     }
                 )
+            except TimeoutError:
+                if metadata_timeout_callback is not None:
+                    metadata_timeout_callback(asset_id, file_path, asset_type.value)
             except Exception as e:
                 logger.debug(f"读取视频元数据失败 {file_path}: {e}")
 
         asset = MediaAsset(
-            asset_id=str(uuid.uuid4()),
+            asset_id=asset_id,
             project_id=project_id,
             file_path=normalize_path(str(path)),
             file_name=path.name,
@@ -639,6 +926,8 @@ class MediaImportService:
         *,
         source_root: str | None = None,
         compute_checksum: bool = True,
+        persistence_mode: str | None = None,
+        progress_callback: Callable[[float], None] | None = None,
     ):
         """
         复制文件到工作区目标目录。
@@ -667,6 +956,10 @@ class MediaImportService:
             # 锁内完成选名（Windows 非法/保留名先映射，冲突自动追加序号），
             # 避免并发导入同目录时唯一命名竞态
             workspace.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "darwin":
+                apply_macos_storage_exclusions(
+                    workspace, exclude_backup=False, prevent_spotlight=True
+                )
             dest = reserve_copy_path(workspace, dest_name)
         try:
             with tempfile.NamedTemporaryFile(
@@ -674,11 +967,17 @@ class MediaImportService:
             ) as temporary_file:
                 staging = Path(temporary_file.name)
             source_checksum, errors = self._copy_or_clone(
-                source_path, staging, compute_checksum=compute_checksum
+                source_path,
+                staging,
+                compute_checksum=compute_checksum,
+                persistence_mode=persistence_mode or config.import_persistence_mode,
+                progress_callback=progress_callback,
             )
             if errors.get(str(staging)):
                 raise OSError(errors[str(staging)])
-            shutil.copystat(source_path, staging, follow_symlinks=False)
+            # macOS 保留 ACL / 资源分支 / Finder 标签 / 创建时间；
+            # 其他平台回退 copystat 并补充扩展属性。
+            copy_file_metadata(source_path, staging)
             staging.replace(dest)
             # 保留源文件时间及权限属性，并补当前用户写权限，
             # 避免工作区副本后续重命名/删除失败。
@@ -700,7 +999,13 @@ class MediaImportService:
         return dest, source_checksum
 
     def _copy_or_clone(
-        self, source_path: Path, staging: Path, *, compute_checksum: bool = True
+        self,
+        source_path: Path,
+        staging: Path,
+        *,
+        compute_checksum: bool = True,
+        persistence_mode: str = "standard",
+        progress_callback: Callable[[float], None] | None = None,
     ):
         """Use APFS clonefile when available, then fall back to streamed copying."""
         if sys.platform == "darwin":
@@ -712,12 +1017,14 @@ class MediaImportService:
                 clonefile = libc.clonefile
                 clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
                 clonefile.restype = ctypes.c_int
-                if clonefile(
-                    os.fsencode(source_path), os.fsencode(staging), 0
-                ) == 0:
+                if clonefile(os.fsencode(source_path), os.fsencode(staging), 0) == 0:
+                    if progress_callback is not None:
+                        progress_callback(1.0)
                     checksum = (
                         self.checksum_service.compute_file_checksum(
-                            str(source_path), ChecksumAlgorithm.XXHASH64
+                            str(source_path),
+                            ChecksumAlgorithm.XXHASH64,
+                            progress_callback=progress_callback,
                         )
                         if compute_checksum
                         else None
@@ -725,11 +1032,17 @@ class MediaImportService:
                     return checksum, {}
             except (OSError, AttributeError, ValueError):
                 pass
+
+        def _target_progress(_destination: str, fraction: float) -> None:
+            if progress_callback is not None:
+                progress_callback(fraction)
+
         return self.checksum_service.copy_file_with_checksum_to_targets(
             str(source_path),
             [str(staging)],
             ChecksumAlgorithm.XXHASH64,
-            fsync=False,
+            progress_callback=_target_progress if progress_callback else None,
+            persistence_mode=persistence_mode,
         )
 
     def copy_asset_to_workspace(

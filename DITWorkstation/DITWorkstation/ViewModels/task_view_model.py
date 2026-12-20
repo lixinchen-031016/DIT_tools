@@ -170,7 +170,6 @@ class TaskViewModel(QObject):
         self._user_activity = None
         self.finished.emit(value)
 
-
     def _on_error(self, message):
         if self.current_record is not None:
             self.current_record.error_summary = message

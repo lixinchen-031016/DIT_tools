@@ -485,12 +485,228 @@ def normalize_path(file_path: str) -> str:
     return unicodedata.normalize("NFC", resolved)
 
 
+_CASE_SENSITIVE_VOLUME_CACHE: dict[int, bool] = {}
+_CASE_SENSITIVE_CACHE_LOCK = threading.Lock()
+
+
+def _nearest_existing_path(path: str | Path) -> str:
+    candidate = Path(path)
+    try:
+        while not candidate.exists() and candidate.parent != candidate:
+            candidate = candidate.parent
+    except OSError:
+        pass
+    return str(candidate)
+
+
+def _probe_darwin_case_sensitive(path: str) -> bool:
+    """探测 macOS 路径所在卷的大小写敏感属性（_PC_CASE_SENSITIVE=11）。"""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        pathconf = libc.pathconf
+        pathconf.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        pathconf.restype = ctypes.c_long
+        value = pathconf(os.fsencode(path), 11)
+        if value != -1:
+            return bool(value)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return False
+
+
+def volume_is_case_sensitive(path: str | Path) -> bool:
+    """判断路径所在卷是否大小写敏感。
+
+    Windows 默认不区分大小写；Linux 常见文件系统区分大小写；macOS 默认
+    APFS 不区分大小写，但用户可创建大小写敏感 APFS 卷，必须按卷属性决策，
+    不能用平台常量一刀切。结果按 st_dev 缓存，避免逐文件调用 pathconf。
+    """
+    if os.name == "nt":
+        return False
+    if sys.platform != "darwin":
+        return True
+    target = _nearest_existing_path(path)
+    device_key: int | None = None
+    try:
+        device_key = os.stat(target).st_dev
+    except OSError:
+        device_key = None
+    if device_key is not None:
+        with _CASE_SENSITIVE_CACHE_LOCK:
+            cached = _CASE_SENSITIVE_VOLUME_CACHE.get(device_key)
+        if cached is not None:
+            return cached
+    sensitive = _probe_darwin_case_sensitive(target)
+    if device_key is not None:
+        with _CASE_SENSITIVE_CACHE_LOCK:
+            _CASE_SENSITIVE_VOLUME_CACHE[device_key] = sensitive
+    return sensitive
+
+
 def path_key(file_path: str | Path) -> str:
-    """数据库路径比较键，统一 Unicode，并匹配常见不区分大小写卷。"""
+    """数据库路径比较键，统一 Unicode，并按卷属性匹配大小写规则。"""
     normalized = os.path.normcase(normalize_path(str(file_path)))
     if sys.platform == "darwin":
+        if volume_is_case_sensitive(str(file_path)):
+            return normalized
         return normalized.casefold()
     return normalized
+
+
+def copy_file_metadata(source_path: str | Path, dest_path: str | Path) -> bool:
+    """复制文件属性（时间/权限/扩展属性），macOS 同时保留 ACL 与创建时间。
+
+    普通 ``shutil.copystat`` 不复制 macOS ACL，且不保证创建时间（birthtime）
+    与扩展属性（Resource Fork、Finder 标签）完整保留。macOS 上调用系统
+    ``copyfile(3)`` 的 COPYFILE_METADATA（ACL | STAT | XATTR）一次复制；
+    失败时回退 ``shutil.copystat``。返回是否完整成功。
+    """
+    source = Path(source_path)
+    dest = Path(dest_path)
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            copyfile = libc.copyfile
+            copyfile.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            copyfile.restype = ctypes.c_int
+            # COPYFILE_ACL(1) | COPYFILE_STAT(2) | COPYFILE_XATTR(4)
+            if copyfile(os.fsencode(source), os.fsencode(dest), None, 0x7) == 0:
+                return True
+        except (OSError, AttributeError, ValueError) as exc:
+            logger.debug(f"macOS copyfile 元数据复制失败，回退 copystat: {exc}")
+    try:
+        import shutil as _shutil
+
+        _shutil.copystat(source, dest, follow_symlinks=False)
+        # 部分平台 copystat 不复制扩展属性，显式补充（Finder 标签 / 资源分支）
+        if hasattr(os, "listxattr"):
+            try:
+                for attr in os.listxattr(source, follow_symlinks=False):
+                    value = os.getxattr(source, attr, follow_symlinks=False)
+                    os.setxattr(dest, attr, value, follow_symlinks=False)
+            except OSError:
+                pass
+        return True
+    except OSError as exc:
+        logger.debug(f"复制文件属性失败 {source} -> {dest}: {exc}")
+        return False
+
+
+def _macos_set_xattr(path: str | Path, name: str, value: bytes) -> bool:
+    """macOS 写入扩展属性（Python 标准库在 macOS 上无 os.setxattr）。"""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        setxattr = libc.setxattr
+        setxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        setxattr.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(value, len(value))
+        return (
+            setxattr(
+                os.fsencode(str(path)),
+                name.encode("utf-8"),
+                buffer,
+                len(value),
+                0,
+                0,
+            )
+            == 0
+        )
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def apply_macos_storage_exclusions(
+    path: str | Path,
+    *,
+    exclude_backup: bool = True,
+    prevent_spotlight: bool = True,
+) -> None:
+    """对应用自有目录（日志/缓存/临时工作区）应用 macOS 排除策略。
+
+    仅操作应用创建的可写目录，绝不向源素材卡写入任何标记。
+    - Spotlight：创建 ``.metadata_never_index``
+    - Time Machine：设置 ``com.apple.metadata:com_apple_backup_excludeItem``
+    """
+    if sys.platform != "darwin":
+        return
+    target = Path(path)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        if prevent_spotlight:
+            marker = target / ".metadata_never_index"
+            if not marker.exists():
+                marker.touch(exist_ok=True)
+        if exclude_backup:
+            import plistlib
+
+            payload = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+            _macos_set_xattr(
+                target,
+                "com.apple.metadata:com_apple_backup_excludeItem",
+                payload,
+            )
+    except OSError as exc:
+        logger.debug(f"应用 macOS 排除属性失败 {target}: {exc}")
+
+
+def open_macos_privacy_settings() -> bool:
+    """打开 macOS「隐私与安全性」文件访问授权页面，辅助 TCC 权限引导。"""
+    if sys.platform != "darwin":
+        return False
+    import subprocess
+
+    try:
+        subprocess.Popen(
+            [
+                "open",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+            ]
+        )
+        return True
+    except OSError:
+        logger.warning("打开 macOS 隐私设置失败")
+        return False
+
+
+def list_subdirectories(path: str | Path, limit: int = 500) -> list[Path]:
+    """轻量目录浏览：只枚举子目录并限制数量，避免大目录阻塞 UI。"""
+    base = Path(path)
+    directories: list[Path] = []
+    try:
+        with os.scandir(base) as entries:
+            for entry in entries:
+                if len(directories) >= max(1, limit):
+                    break
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name.startswith("."):
+                        continue
+                except OSError:
+                    continue
+                directories.append(Path(entry.path))
+    except OSError:
+        return []
+    directories.sort(key=lambda item: item.name.casefold())
+    return directories
 
 
 def get_file_stem(file_path: str) -> str:
@@ -538,6 +754,11 @@ _POSITIVE_INT_CONFIG_FIELDS = {
     "max_parallel_copies",
     "search_page_size",
     "max_import_workers",
+    "import_page_size",
+    "scan_batch_size",
+    "thumbnail_video_workers",
+    "checksum_cache_flush_batch",
+    "file_manager_large_dir_threshold",
 }
 _settings_load_issue: str | None = None
 #: 最近一次设置载入/导入时被忽略的配置项提示（供 UI 展示）
@@ -909,9 +1130,7 @@ def clear_recent_paths(category: str = "default") -> int:
         if _settings_debounce_timer is not None:
             _settings_debounce_timer.cancel()
         if _settings_pending:
-            _settings_debounce_timer = threading.Timer(
-                0.35, flush_debounced_settings
-            )
+            _settings_debounce_timer = threading.Timer(0.35, flush_debounced_settings)
             _settings_debounce_timer.daemon = True
             _settings_debounce_timer.start()
         else:
@@ -1004,7 +1223,19 @@ def apply_saved_config():
     from DITWorkstation.App import config
 
     _PATH_FIELDS = {"db_dir", "report_dir", "log_dir", "thumbnail_cache_dir"}
+    _enum_validators = {
+        "import_persistence_mode": {"fast", "standard", "strict"},
+        "import_metadata_mode": {"fast", "standard", "full"},
+    }
     for key, value in load_app_settings().items():
+        if key in _enum_validators and value not in _enum_validators[key]:
+            _settings_warnings.append(f"{key} 取值非法，已忽略: {value!r}")
+            continue
+        if key in _POSITIVE_INT_CONFIG_FIELDS and (
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+        ):
+            _settings_warnings.append(f"{key} 必须为正整数，已忽略: {value!r}")
+            continue
         if hasattr(config, key):
             if key in _PATH_FIELDS and isinstance(value, str):
                 checked = _validate_config_path(key, value, _settings_warnings)
@@ -1087,14 +1318,11 @@ def pick_directory(
     start_path: str = "",
     category: str = "default",
 ) -> str:
-    """统一的目录选择对话框（打包后兼容），支持最近使用记录。
+    """统一的目录选择对话框，支持最近使用记录与轻量目录浏览。
 
-    Windows 打包后原生 QFileDialog 可能因 COM 初始化 / manifest 问题返回空字符串
-    （即使选中了目录）。若先弹原生再回退非原生，会弹两次对话框，用户取消第二次
-    后路径为空，导致目标列表不显示等bug。
-
-    此处在 frozen（PyInstaller 打包）环境下直接使用 Qt 非原生对话框；
-    开发环境仍用原生以获得更好体验。
+    默认使用只枚举子目录并限制数量的轻量选择器，避免 TB 级/数十万文件目录
+    在大目录 QFileDialog 中卡顿；设置环境变量 ``DIT_NATIVE_DIR_DIALOG=1``
+    可显式降级回 QFileDialog（Windows 冻结态使用非原生对话框规避 COM 问题）。
 
     Args:
         parent: 父窗口
@@ -1116,20 +1344,37 @@ def pick_directory(
 
     import sys
 
-    from PySide6.QtWidgets import QFileDialog
+    path = ""
+    if os.environ.get("DIT_NATIVE_DIR_DIALOG") != "1":
+        try:
+            from PySide6.QtWidgets import QApplication
 
-    if getattr(sys, "frozen", False) and sys.platform == "win32":
-        path = QFileDialog.getExistingDirectory(
-            parent,
-            title,
-            start_path,
-            options=(
-                QFileDialog.Option.DontUseNativeDialog
-                | QFileDialog.Option.DontUseCustomDirectoryIcons
-            ),
-        )
-    else:
-        path = QFileDialog.getExistingDirectory(parent, title, start_path)
+            if QApplication.instance() is not None:
+                from DITWorkstation.Views.Widgets.lightweight_dir_dialog import (
+                    LightweightDirectoryDialog,
+                )
+
+                path = LightweightDirectoryDialog.get_directory(
+                    parent, title, start_path
+                )
+        except Exception as exc:
+            logger.debug(f"轻量目录选择器不可用，降级 QFileDialog: {exc}")
+            path = ""
+    if not path and os.environ.get("DIT_NATIVE_DIR_DIALOG") == "1":
+        from PySide6.QtWidgets import QFileDialog
+
+        if getattr(sys, "frozen", False) and sys.platform == "win32":
+            path = QFileDialog.getExistingDirectory(
+                parent,
+                title,
+                start_path,
+                options=(
+                    QFileDialog.Option.DontUseNativeDialog
+                    | QFileDialog.Option.DontUseCustomDirectoryIcons
+                ),
+            )
+        else:
+            path = QFileDialog.getExistingDirectory(parent, title, start_path)
     path = path or ""
     if path:
         add_recent_path(path, category)
@@ -1258,11 +1503,30 @@ def _windows_select_in_explorer(path: str) -> bool:
         return False
 
 
+FILE_MANAGER_LARGE_DIR_THRESHOLD = 50_000
+
+
+def _directory_entry_count_exceeds(directory: Path, limit: int) -> bool:
+    """迭代统计目录条目数，超过阈值立即返回，避免大目录长时间阻塞。"""
+    try:
+        count = 0
+        with os.scandir(directory) as entries:
+            for _entry in entries:
+                count += 1
+                if count > limit:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def open_in_file_manager(path: str) -> bool:
     """跨平台在系统文件管理器中打开路径（目录或文件所在目录）。
 
     - 目录：直接打开
-    - 文件：打开所在目录（Windows 上额外选中该文件）
+    - 文件：macOS 使用 ``open -R`` 高亮文件；Windows 优先 Shell API 选中
+    - 超大目录（> 阈值）：跳过精确选中，只打开所在目录，避免 Explorer/Finder
+      卡死或弹出大目录警告
     - 失败返回 False，调用方自行弹错
     """
     import subprocess
@@ -1271,20 +1535,26 @@ def open_in_file_manager(path: str) -> bool:
 
     try:
         target = _Path(path)
-        if target.is_file():
-            dir_path = str(target.parent)
-        else:
-            dir_path = str(target)
+        is_file = target.is_file()
+        dir_path = str(target.parent) if is_file else str(target)
+        large_dir = is_file and _directory_entry_count_exceeds(
+            target.parent, FILE_MANAGER_LARGE_DIR_THRESHOLD
+        )
+        if large_dir:
+            logger.info(f"目录条目过多，仅打开所在目录而非精确选中: {dir_path}")
         if sys.platform == "darwin":
-            subprocess.Popen(["open", dir_path])
+            if is_file and not large_dir:
+                subprocess.Popen(["open", "-R", str(target)])
+            else:
+                subprocess.Popen(["open", dir_path])
         elif sys.platform == "win32":
             # 优先使用 Shell API 选中文件（支持特殊字符/长路径），失败回退 explorer
             opened = False
-            if target.is_file():
+            if is_file and not large_dir:
                 opened = _windows_select_in_explorer(str(target))
             if not opened:
-                if target.is_file():
-                    subprocess.Popen(["explorer", f"/select,{target}"])
+                if is_file and not large_dir:
+                    subprocess.Popen(["explorer", f'/select,"{target}"'])
                 else:
                     subprocess.Popen(["explorer", dir_path])
         else:
@@ -1369,6 +1639,9 @@ class Logger:
         self.close_file_handler()
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
+            apply_macos_storage_exclusions(
+                log_dir, exclude_backup=True, prevent_spotlight=True
+            )
             file_handler = RotatingFileHandler(
                 log_dir / "dit_workstation.log",
                 maxBytes=5 * 1024 * 1024,  # 单文件上限 5MB
