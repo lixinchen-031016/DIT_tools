@@ -892,25 +892,7 @@ class BackupService:
                     continue
                 try:
                     stat = Path(item["path"]).stat()
-                    if (
-                        stat.st_size != item.get("size")
-                        or (
-                            item.get("mtime_ns") is not None
-                            and stat.st_mtime_ns != item["mtime_ns"]
-                        )
-                        or (
-                            item.get("source_dev") is not None
-                            and stat.st_dev != item["source_dev"]
-                        )
-                        or (
-                            item.get("source_ino") is not None
-                            and stat.st_ino != item["source_ino"]
-                        )
-                        or (
-                            item.get("source_ctime_ns") is not None
-                            and stat.st_ctime_ns != item["source_ctime_ns"]
-                        )
-                    ):
+                    if self._source_snapshot_mismatch(stat, item):
                         missing.append(relative)
                         continue
                 except OSError:
@@ -953,6 +935,35 @@ class BackupService:
         return self._finalize_and_persist(
             job, files, project_id, operation_event="备份重试"
         )
+
+    @staticmethod
+    def _source_snapshot_mismatch(stat, item: dict) -> bool:
+        """判断源文件是否相对备份快照发生变化。
+
+        Windows 上 ``os.scandir`` 的 ``DirEntry.stat()`` 可能不填充
+        ``st_dev/st_ino``（返回 0），而 ``Path.stat()`` 会通过句柄返回真实
+        文件索引。快照中记录为 0/None 的设备与 inode 应视为“不可用”跳过
+        比较，否则重试时会把未变化的源文件误判为缺失/已变化。
+        """
+        if stat.st_size != item.get("size"):
+            return True
+        if item.get("mtime_ns") is not None and stat.st_mtime_ns != item["mtime_ns"]:
+            return True
+        # Windows 上 DirEntry.stat 与 Path.stat 的 ctime/dev/ino 来源可能不同
+        # （前者来自目录枚举数据，后者来自文件句柄）；仅用大小 + 修改时间
+        # 判定源文件是否变化，避免把未变化文件误判为缺失。POSIX 仍做完整比对。
+        if os.name != "nt":
+            if item.get("source_ctime_ns") is not None and (
+                stat.st_ctime_ns != item["source_ctime_ns"]
+            ):
+                return True
+            stored_dev = item.get("source_dev")
+            if stored_dev not in (None, 0) and stat.st_dev != stored_dev:
+                return True
+            stored_ino = item.get("source_ino")
+            if stored_ino not in (None, 0) and stat.st_ino != stored_ino:
+                return True
+        return False
 
     def _persist_snapshot(
         self,
