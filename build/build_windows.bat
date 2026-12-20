@@ -4,7 +4,8 @@ REM
 REM 前置条件：
 REM   1. Windows 主机（PyInstaller 不支持交叉编译）
 REM   2. Python 3.11+ 已安装（python 或 py 启动器均可）
-REM   3. 已安装 MediaInfo: https://mediaarea.net/en/MediaInfo（可选）
+REM   3. 已安装 MediaInfo: https://mediaarea.net/en/MediaInfo（必需）
+REM   4. 已安装 ffmpeg/ffprobe 并加入 PATH（必需）
 REM
 REM 用法：
 REM   cd DIT_tools

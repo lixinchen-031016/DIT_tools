@@ -4,7 +4,7 @@
 # 前置条件：
 #   1. macOS 主机（PyInstaller 不支持交叉编译）
 #   2. Python 3.11+ 已安装
-#   3. 已安装 MediaInfo: brew install mediainfo
+#   3. 已安装 MediaInfo 与 ffmpeg/ffprobe: brew install mediainfo ffmpeg
 #
 # 用法：
 #   cd DIT_tools/

@@ -103,7 +103,23 @@ def _collect_ffmpeg_binaries():
         print("[spec] warning: ffmpeg/ffprobe unavailable, video thumbnails use fallbacks")
         return binaries
     if platform.system() != "Darwin":
-        return [(tool, ".") for tool in tools]
+        # Windows/Linux：ffmpeg 可能是动态链接构建，需一并收集同目录 DLL，
+        # 否则打包后的 exe 在干净机器上会因缺少 libav* 等 DLL 启动失败。
+        collected = []
+        seen = set()
+        for tool in tools:
+            resolved = str(Path(tool).resolve())
+            if resolved not in seen:
+                collected.append((resolved, "."))
+                seen.add(resolved)
+            if platform.system() == "Windows":
+                for dll in Path(resolved).parent.glob("*.dll"):
+                    dll_path = str(dll.resolve())
+                    if dll_path not in seen:
+                        collected.append((dll_path, "."))
+                        seen.add(dll_path)
+        print(f"[spec] bundled ffmpeg tools: {len(collected)} files")
+        return collected
 
     pending = [Path(tool).resolve() for tool in tools]
     seen = set()
