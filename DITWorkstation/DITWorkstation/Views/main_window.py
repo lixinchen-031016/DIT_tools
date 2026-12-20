@@ -128,7 +128,7 @@ class MainWindow(QMainWindow):
     """主窗口"""
 
     _background_status = Signal(str, object)
-    _camera_identified = Signal(object)
+    _card_identity_ready = Signal(str, str, object, object)
 
     def __getattr__(self, name: str):
         """按需创建尚未实例化的视图属性（懒加载）。
@@ -148,7 +148,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self._background_status.connect(self._set_task_status)
-        self._camera_identified.connect(self._on_camera_identified)
+        self._card_identity_ready.connect(self._on_card_identity_ready)
+        self._card_fingerprints: dict[str, str] = {}
         self.setWindowTitle(f"DIT工作站 {APP_VERSION} - 专业摄影数据管理")
         # 最小 1024x720（§8.4：适配小屏幕与系统缩放，不再固定 1200x800）
         self.setMinimumSize(1024, 720)
@@ -883,7 +884,7 @@ class MainWindow(QMainWindow):
         seen_workers = set()
         task_models = {
             "backup": ("task_vm", "_post_backup_vm"),
-            "import": ("task_vm",),
+            "import": ("task_vm", "_scan_vm"),
             "raw": ("task_vm", "_auto_import_vm", "_match_scan_vm"),
             "dashboard": ("task_vm",),
             "library": ("_page_vm", "_export_vm"),
@@ -1132,63 +1133,65 @@ class MainWindow(QMainWindow):
         # KIOSK 窗口打开期间由其处理卡片事件（避免双重触发）
         if self._kiosk_active:
             return
-        if getattr(config, "auto_detect_volume", True):
+        auto_detect = getattr(config, "auto_detect_volume", True)
+        auto_queue = (
+            self.card_batch_queue is not None
+            and getattr(config, "auto_card_automation_enabled", False)
+            and is_enabled("card_automation")
+        )
+        if auto_detect:
             self._set_task_status(
                 f"检测到存储卡: {Path(path).name or path}", COLOR.WARNING
             )
             self._navigate_to("import")
             if self.import_view is not None:
-                self.import_view.set_source_folder(path, auto_scan=True)
-            # 擦除保护：插入未验证备份的卡时持续提醒
-            from DITWorkstation.Services.card_identity import card_wipe_warning
-
-            wipe_warning = card_wipe_warning(path)
-            if wipe_warning:
-                self._set_task_status(f"⚠️ {wipe_warning}", COLOR.WARNING)
-            # 相机品牌机型识别（EXIF，抽样 ≤3 个文件），结果供提示与钩子使用
+                self.import_view.set_source_folder(path, auto_scan=not auto_queue)
             self.card_camera_info = None
-            threading.Thread(
-                target=self._identify_card_camera, args=(path,), daemon=True
-            ).start()
-        # 队列仅在相机卡自动化可用时创建（极简模式为 None）
+        if auto_detect or auto_queue:
+            threading.Thread(target=self._inspect_card, args=(path,), daemon=True).start()
+
+    def _inspect_card(self, path: str):
+        """后台采集卡指纹、擦除保护状态和相机信息。"""
+        from DITWorkstation.Services.camera_identity_service import (
+            identify_camera_for_card,
+        )
+        from DITWorkstation.Services.card_identity import (
+            card_wipe_warning,
+            compute_card_fingerprint,
+        )
+
+        try:
+            fingerprint = compute_card_fingerprint(path)
+            warning = card_wipe_warning(path, fingerprint)
+            info = identify_camera_for_card(path)
+        except Exception as e:
+            logger.debug(f"存储卡身份识别异常 {path}: {e}")
+            fingerprint, warning, info = "", None, None
+        self._card_identity_ready.emit(path, fingerprint, warning, info)
+
+    @Slot(str, str, object, object)
+    def _on_card_identity_ready(self, path, fingerprint, warning, info):
+        self._card_fingerprints[path] = fingerprint
+        self.card_camera_info = info
+        if warning:
+            self._set_task_status(f"⚠️ {warning}", COLOR.WARNING)
+        if info:
+            label = f"{info['make']} {info['model']}".strip()
+            self._set_task_status(f"识别到相机: {label}", COLOR.SUCCESS)
         if (
             self.card_batch_queue is not None
             and getattr(config, "auto_card_automation_enabled", False)
             and is_enabled("card_automation")
         ):
-            self.card_batch_queue.enqueue(path)
-
-    def _identify_card_camera(self, path: str):
-        """后台识别插卡相机品牌机型，识别成功后更新状态栏并缓存供钩子使用。"""
-        from DITWorkstation.Services.camera_identity_service import (
-            identify_camera_for_card,
-        )
-
-        try:
-            info = identify_camera_for_card(path)
-        except Exception as e:
-            logger.debug(f"相机识别异常 {path}: {e}")
-            info = None
-        self._camera_identified.emit(info)
-
-    @Slot(object)
-    def _on_camera_identified(self, info):
-        self.card_camera_info = info
-        if info:
-            label = f"{info['make']} {info['model']}".strip()
-            self._set_task_status(f"识别到相机: {label}", COLOR.SUCCESS)
+            self.card_batch_queue.enqueue(path, fingerprint=fingerprint)
 
     def _on_card_automation_finished(self, result):
         self.card_automation_worker = None
         source_path = self.card_automation_source_path
         # 多卡队列：记录指纹并派发下一张
-        fingerprint = ""
+        fingerprint = self._card_fingerprints.get(source_path or "", "")
         if source_path and self.card_batch_queue is not None:
-            from DITWorkstation.Services.card_identity import compute_card_fingerprint
-
-            fp = compute_card_fingerprint(source_path)
-            fingerprint = fp
-            self.card_batch_queue.on_finished(fingerprint=fp)
+            self.card_batch_queue.on_finished(fingerprint=fingerprint)
         backup = result.get("backup") if isinstance(result, dict) else None
         imported = (
             (result.get("import") or {}).get("imported", 0)

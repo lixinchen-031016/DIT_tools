@@ -140,7 +140,9 @@ class BackupTarget:
     failed_files: list[str] = field(
         default_factory=list
     )  # 失败文件相对路径列表（供断点续传/重试）
-    pending_files: list[str] = field(default_factory=list)  # 尚未处理文件（异常恢复用）
+    pending_files: list[str] | set[str] = field(
+        default_factory=set
+    )  # 尚未处理文件（异常恢复用）
     copy_states: dict[str, str] = field(default_factory=dict, repr=False)
     copy_identities: dict[str, dict] = field(default_factory=dict, repr=False)
 

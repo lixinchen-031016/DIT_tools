@@ -325,7 +325,9 @@ class LogRepository(BaseRepository):
         """删除早于 cutoff 的操作审计日志并返回删除条数。"""
         with self._transaction() as conn:
             cursor = conn.execute(
-                "DELETE FROM operation_logs WHERE created_at < ?",
+                "DELETE FROM operation_logs WHERE log_id IN ("
+                "SELECT log_id FROM operation_logs WHERE created_at < ? "
+                "ORDER BY created_at LIMIT 1000)",
                 (cutoff.isoformat(),),
             )
             return cursor.rowcount

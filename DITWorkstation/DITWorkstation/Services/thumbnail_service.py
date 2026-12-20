@@ -13,8 +13,10 @@
 """
 
 import io
+import os
 import platform
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -47,6 +49,7 @@ class ThumbnailService(QObject):
         self._pool = QThreadPool.globalInstance()
         self._pool.setMaxThreadCount(4)
         self._inflight: set[tuple[str, int]] = set()
+        self._workers: dict[tuple[str, int], _ThumbnailWorker] = {}
         self._inflight_lock = threading.Lock()
         # 视频抽帧依赖系统 ffmpeg（缺失时视频显示占位，不报错）
         self._ffmpeg_available = shutil.which("ffmpeg") is not None
@@ -83,10 +86,15 @@ class ThumbnailService(QObject):
         with self._inflight_lock:
             if request_key in self._inflight:
                 return None
+            while len(self._workers) >= 16:
+                oldest_key = next(iter(self._workers))
+                self._workers.pop(oldest_key).cancel()
             self._inflight.add(request_key)
         worker = _ThumbnailWorker(
             self, cache_key, file_path, asset_type, size, cache_file
         )
+        with self._inflight_lock:
+            self._workers[request_key] = worker
         try:
             self._pool.start(worker)
         except Exception:
@@ -321,16 +329,10 @@ class ThumbnailService(QObject):
             "pipe:1",
         ]
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if result.returncode == 0 and result.stdout:
+            result = ThumbnailService._run_tool(cmd, timeout=15)
+            if result is not None and result.returncode == 0 and result.stdout:
                 return result.stdout
-        except (subprocess.TimeoutExpired, OSError) as e:
+        except OSError as e:
             logger.warning(f"ffmpeg 抽帧失败 {file_path}: {e}")
         return None
 
@@ -345,26 +347,50 @@ class ThumbnailService(QObject):
             return None
         out_dir = tempfile.mkdtemp(prefix="dit_thumb_")
         try:
-            result = subprocess.run(
+            result = ThumbnailService._run_tool(
                 ["qlmanage", "-t", "-s", str(size), "-o", out_dir, file_path],
-                capture_output=True,
                 timeout=30,
-                check=False,
             )
-            if result.returncode != 0:
+            if result is None or result.returncode != 0:
                 return None
             png = Path(out_dir) / (Path(file_path).name + ".png")
+            if not png.exists():
+                candidates = list(Path(out_dir).glob("*.png"))
+                png = candidates[0] if len(candidates) == 1 else png
             if not png.exists():
                 return None
             from PIL import Image
 
             with Image.open(png) as img:
                 return ThumbnailService._to_png(img, size)
-        except (subprocess.TimeoutExpired, OSError) as e:
+        except OSError as e:
             logger.debug(f"QuickLook 抽帧失败 {file_path}: {e}")
             return None
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
+
+    @staticmethod
+    def _run_tool(command, timeout):
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.kill()
+            process.communicate()
+            raise OSError("视频缩略图工具超时")
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     @staticmethod
     def _av_frame(file_path: str, size: int) -> bytes | None:
@@ -376,6 +402,12 @@ class ThumbnailService(QObject):
         try:
             with av.open(file_path) as container:
                 stream = next(s for s in container.streams if s.type == "video")
+                try:
+                    time_base = stream.time_base
+                    if time_base is not None and float(time_base) > 0:
+                        container.seek(int(1 / float(time_base)), stream=stream)
+                except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+                    pass
                 for frame in container.decode(stream):
                     img = frame.to_image()
                     break
@@ -398,10 +430,16 @@ class _ThumbnailWorker(QRunnable):
         self._asset_type = asset_type
         self._size = size
         self._cache_file = cache_file
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
 
     @Slot()
     def run(self):
         try:
+            if self._cancelled.is_set():
+                return
             data = self._service._generate(
                 self._file_path, self._asset_type, self._size
             )
@@ -415,4 +453,6 @@ class _ThumbnailWorker(QRunnable):
             self._service._thumbnail_bytes_ready.emit(self._cache_key, data)
         finally:
             with self._service._inflight_lock:
-                self._service._inflight.discard((self._cache_key, self._size))
+                request_key = (self._cache_key, self._size)
+                self._service._inflight.discard(request_key)
+                self._service._workers.pop(request_key, None)

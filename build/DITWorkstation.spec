@@ -13,6 +13,7 @@ DITWorkstation PyInstaller 打包配置
 import os
 import sys
 import platform
+import shutil
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -93,6 +94,42 @@ def _collect_mediainfo_binaries():
     return binaries
 
 
+def _collect_ffmpeg_binaries():
+    """Bundle available ffmpeg tools and Homebrew dylibs for clean macOS hosts."""
+    binaries = []
+    tools = [shutil.which(name) for name in ("ffmpeg", "ffprobe")]
+    tools = [tool for tool in tools if tool]
+    if not tools:
+        print("[spec] warning: ffmpeg/ffprobe unavailable, video thumbnails use fallbacks")
+        return binaries
+    if platform.system() != "Darwin":
+        return [(tool, ".") for tool in tools]
+
+    pending = [Path(tool).resolve() for tool in tools]
+    seen = set()
+    while pending:
+        binary = pending.pop()
+        if binary in seen:
+            continue
+        seen.add(binary)
+        binaries.append((str(binary), "."))
+        try:
+            output = subprocess.check_output(
+                ["otool", "-L", str(binary)], text=True, stderr=subprocess.DEVNULL
+            )
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        for line in output.splitlines()[1:]:
+            dependency = line.strip().split(" ", 1)[0]
+            dependency_path = Path(dependency)
+            if not dependency_path.is_absolute() or not dependency_path.exists():
+                continue
+            if str(dependency_path).startswith(("/opt/homebrew/", "/usr/local/")):
+                pending.append(dependency_path.resolve())
+    print(f"[spec] bundled ffmpeg tools and dylibs: {len(binaries)} files")
+    return binaries
+
+
 hiddenimports = [
     # PySide6 模块
     "PySide6.QtCore",
@@ -117,7 +154,7 @@ hiddenimports += collect_submodules("reportlab.pdfbase")
 a = Analysis(
     [ENTRY_SCRIPT],
     pathex=[str(PROJECT_ROOT / "DITWorkstation")],
-    binaries=_collect_mediainfo_binaries(),
+    binaries=_collect_mediainfo_binaries() + _collect_ffmpeg_binaries(),
     # 随包分发用户手册（帮助菜单「用户手册...」在应用内渲染）
     datas=[
         (str(PROJECT_ROOT / "DITWorkstation" / "docs"), "docs"),
@@ -184,6 +221,11 @@ if sys.platform == "darwin":
             "CFBundleVersion": BUILD_NUMBER,
             "NSHighResolutionCapable": True,
             "NSPhotoLibraryUsageDescription": "DIT工作站需要访问照片库以管理摄影素材。",
+            "NSDesktopFolderUsageDescription": "DIT工作站需要读取桌面中由用户选择的摄影素材。",
+            "NSDocumentsFolderUsageDescription": "DIT工作站需要读取文稿中由用户选择的项目和摄影素材。",
+            "NSDownloadsFolderUsageDescription": "DIT工作站需要读取下载目录中由用户选择的摄影素材。",
+            "NSRemovableVolumesUsageDescription": "DIT工作站需要读取用户选择的相机存储卡和外置素材盘。",
+            "NSNetworkVolumesUsageDescription": "DIT工作站需要读取用户选择的网络素材卷。",
         },
     )
 elif sys.platform == "win32":

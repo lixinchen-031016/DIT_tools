@@ -28,6 +28,29 @@ class DeviceQuotaManager:
         candidate = Path(path).expanduser()
         while not candidate.exists() and candidate != candidate.parent:
             candidate = candidate.parent
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                volume_root = ctypes.create_unicode_buffer(32768)
+                if kernel32.GetVolumePathNameW(
+                    str(candidate), volume_root, len(volume_root)
+                ):
+                    serial = ctypes.c_uint32()
+                    if kernel32.GetVolumeInformationW(
+                        volume_root.value,
+                        None,
+                        0,
+                        ctypes.byref(serial),
+                        None,
+                        None,
+                        None,
+                        0,
+                    ):
+                        return ("volume-serial", int(serial.value))
+            except (AttributeError, OSError, TypeError):
+                pass
         try:
             return ("device", candidate.stat().st_dev)
         except OSError:

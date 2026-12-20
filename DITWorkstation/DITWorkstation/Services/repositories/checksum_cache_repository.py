@@ -22,7 +22,7 @@ class ChecksumCacheRepository(BaseRepository):
         algorithm: str,
     ) -> str | None:
         try:
-            with self._transaction() as conn:
+            with self._connection() as conn:
                 row = conn.execute(
                     "SELECT hash_value FROM checksum_cache "
                     "WHERE file_path = ? AND file_size = ? AND mtime_ns = ? AND algorithm = ?",
@@ -30,17 +30,6 @@ class ChecksumCacheRepository(BaseRepository):
                 ).fetchone()
                 if row is None:
                     return None
-                conn.execute(
-                    "UPDATE checksum_cache SET accessed_at = ? "
-                    "WHERE file_path = ? AND file_size = ? AND mtime_ns = ? AND algorithm = ?",
-                    (
-                        now_local().isoformat(),
-                        file_path,
-                        file_size,
-                        mtime_ns,
-                        algorithm,
-                    ),
-                )
                 return row["hash_value"]
         except Exception as exc:
             logger.debug("校验和缓存查询失败: %s", exc)

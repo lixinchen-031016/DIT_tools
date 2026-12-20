@@ -8,12 +8,13 @@
 import os
 import platform
 import string
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Signal
 
-from DITWorkstation.App import config
 from DITWorkstation.Utils import logger
+from DITWorkstation.Utils.common import is_network_or_synced_path
 
 
 def list_volume_roots() -> list:
@@ -23,11 +24,20 @@ def list_volume_roots() -> list:
         vol = Path("/Volumes")
         try:
             if vol.is_dir():
-                return [
-                    str(p)
-                    for p in vol.iterdir()
-                    if p.is_dir() and not p.name.startswith(".")
-                ]
+                roots = []
+                for path in vol.iterdir():
+                    if path.name.startswith(".") or not path.is_dir():
+                        continue
+                    try:
+                        volume_flags = os.statvfs(path).f_flag
+                        if volume_flags & getattr(os, "ST_RDONLY", 1):
+                            continue
+                    except OSError:
+                        continue
+                    network, _reason = is_network_or_synced_path(path)
+                    if not network:
+                        roots.append(str(path))
+                return roots
         except OSError as exc:
             logger.warning(f"枚举 macOS 挂载卷失败: {exc}")
         return []
@@ -42,9 +52,8 @@ def list_volume_roots() -> list:
                 if not mask & (1 << index):
                     continue
                 drive = f"{letter}:\\"
-                # DRIVE_REMOVABLE=2（读卡器/U 盘）、DRIVE_FIXED=3（内置/移动盘）；
-                # 排除远程映射盘(4)、光驱(5) 等，避免轮询无关卷。
-                if get_type(drive) in (2, 3) and os.path.isdir(drive):
+                # 只自动检测可移动设备，避免固定硬盘被当成素材卡。
+                if get_type(drive) == 2:
                     roots.append(drive)
         except (AttributeError, OSError) as exc:
             logger.warning(f"枚举 Windows 驱动器失败: {exc}")
@@ -65,25 +74,24 @@ def looks_like_card(path: str) -> bool:
     """
     try:
         root = Path(path)
-        if not root.is_dir():
-            return False
         media_count = 0
-        for entry in root.iterdir():
-            if entry.is_dir():
-                # 相机标准目录：DCIM（照片） / AVCHD / PRIVATE（视频）
-                if entry.name.upper() in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT"):
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.upper() in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT") and entry.is_dir(follow_symlinks=False):
                     return True
-            elif entry.is_file() and config.is_media_file(entry.name):
-                media_count += 1
-                if media_count >= 3:
-                    return True
+                if entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in {
+                    ".jpg", ".jpeg", ".png", ".mp4", ".mov", ".mxf", ".cr2", ".cr3", ".arw", ".nef"
+                }:
+                    media_count += 1
+                    if media_count >= 3:
+                        return True
         return False
     except (OSError, PermissionError):
         return False
 
 
 class VolumeMonitor(QObject):
-    """轮询挂载卷变化，识别新增存储卡。"""
+    """在后台轮询挂载卷，避免访问休眠设备时阻塞界面。"""
 
     volume_mounted = Signal(str)
     volume_unmounted = Signal(str)
@@ -92,17 +100,30 @@ class VolumeMonitor(QObject):
         super().__init__(parent)
         self._interval_ms = interval_ms
         self._known = set()
-        self._timer = QTimer(self)
-        self._timer.setInterval(interval_ms)
-        self._timer.timeout.connect(self._poll)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def start(self):
         """启动监听。启动时已存在的卷不触发挂载事件（避免启动即跳转）。"""
-        self._known = set(list_volume_roots())
-        self._timer.start()
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._thread.start()
 
     def stop(self):
-        self._timer.stop()
+        self._stop_event.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2)
+        self._thread = None
+
+    def _poll_loop(self):
+        try:
+            self._known = set(list_volume_roots())
+        except OSError:
+            self._known = set()
+        while not self._stop_event.wait(self._interval_ms / 1000):
+            self._poll()
 
     def _poll(self):
         try:

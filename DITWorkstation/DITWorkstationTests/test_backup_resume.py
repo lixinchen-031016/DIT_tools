@@ -261,7 +261,7 @@ def test_interrupted_ledger_cleans_owned_stage_and_requeues_file(tmp_path):
     assert recovered is not None
     assert recovered.status == BackupStatus.FAILED
     assert recovered.targets[0].failed_files == ["f0.dat"]
-    assert recovered.targets[0].pending_files == []
+    assert recovered.targets[0].pending_files == set()
     assert not stage.exists()
     assert recovered.targets[0].copy_states["f0.dat"] == "failed"
     reopened.close_all()

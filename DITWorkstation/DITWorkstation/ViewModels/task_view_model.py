@@ -11,6 +11,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from DITWorkstation.Utils import now_local
+from DITWorkstation.Utils.common import begin_user_activity, end_user_activity
 from DITWorkstation.Utils.workers import TaskState, WorkerThread
 
 
@@ -91,6 +92,7 @@ class TaskViewModel(QObject):
             project_id=project_id,
             recovery_info=dict(recovery_info or {}),
         )
+        self._user_activity = begin_user_activity()
         if self.task_store is not None:
             try:
                 self.current_record.task_id = self.task_store.create_task_history(
@@ -160,11 +162,14 @@ class TaskViewModel(QObject):
     def _on_finished(self, value):
         if self.current_record is not None:
             self.current_record.completed_at = now_local()
-            self._persist_current(output={"result": value})
+            self._persist_current(output={"result": _history_summary(value)})
             self.history.append(self.current_record)
             self.current_record = None
         self._clear_worker()
+        end_user_activity(self._user_activity)
+        self._user_activity = None
         self.finished.emit(value)
+
 
     def _on_error(self, message):
         if self.current_record is not None:
@@ -174,6 +179,8 @@ class TaskViewModel(QObject):
             self.history.append(self.current_record)
             self.current_record = None
         self._clear_worker()
+        end_user_activity(self._user_activity)
+        self._user_activity = None
         self.error.emit(message)
 
     def _persist_current(self, *, output: dict | None = None, error_summary: str = ""):
@@ -191,3 +198,22 @@ class TaskViewModel(QObject):
             )
         except Exception:
             return
+
+
+def _history_summary(value):
+    """Keep large task results out of the SQLite history payload."""
+    if not isinstance(value, dict):
+        return value
+    summary = {
+        key: item
+        for key, item in value.items()
+        if key not in {"details", "file_snapshots"}
+    }
+    details = value.get("details")
+    if isinstance(details, list):
+        summary["detail_count"] = len(details)
+        summary["details_sample"] = details[:200]
+    snapshots = value.get("file_snapshots")
+    if isinstance(snapshots, list):
+        summary["file_snapshot_count"] = len(snapshots)
+    return summary

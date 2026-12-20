@@ -91,7 +91,7 @@ def test_unicode_and_case_collision_keys_match_windows_defaults():
     assert normalize_name_key("cafe\u0301.CR3") == normalize_name_key("café.cr3")
 
 
-def test_windows_volume_enumeration_includes_removable_and_fixed_drives(monkeypatch):
+def test_windows_volume_enumeration_only_includes_removable_drives(monkeypatch):
     import ctypes
 
     from DITWorkstation.Services import volume_monitor
@@ -110,7 +110,7 @@ def test_windows_volume_enumeration_includes_removable_and_fixed_drives(monkeypa
     )
     monkeypatch.setattr(volume_monitor.os.path, "isdir", lambda path: True)
 
-    assert volume_monitor.list_volume_roots() == ["C:\\", "E:\\"]
+    assert volume_monitor.list_volume_roots() == ["E:\\"]
 
 
 def test_backup_failure_preserves_existing_target_and_cleans_staging(
@@ -575,6 +575,8 @@ def test_path_key_and_is_path_under_are_normalized(tmp_path, monkeypatch):
     target = tmp_path / "Café.CR3"
     target.write_bytes(b"x")
     expected = os.path.normcase(common.normalize_path(str(target)))
+    if sys.platform == "darwin":
+        expected = expected.casefold()
     assert common.path_key(str(target)) == expected
     monkeypatch.setattr(common.os.path, "normcase", lambda value: value.lower())
     assert common.path_key(str(target)) == expected.lower()

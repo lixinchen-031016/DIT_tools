@@ -78,6 +78,7 @@ class DatabaseService:
         # 线程级连接池：每个线程复用同一连接，避免高频操作反复建连 + 重复设置 PRAGMA
         self._conns: dict = {}
         self._conns_lock = threading.Lock()
+        self._conn_local = threading.local()
         self._transaction_local = threading.local()
         self._had_existing_db = (
             self.db_path.exists() and self.db_path.stat().st_size > 0
@@ -105,7 +106,9 @@ class DatabaseService:
         conn.execute(
             f"PRAGMA synchronous={'NORMAL' if self.journal_mode == 'WAL' else 'FULL'}"
         )
-        conn.execute("PRAGMA cache_size=-20000")
+        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA wal_autocheckpoint=2000")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         # WAL 模式下允许多读 + 单写；主线程与 worker 线程并发写时，
         # busy_timeout 让第二个写者等待 5 秒而非立即抛 SQLITE_BUSY，
         # 避免备份回写 / UI 更新等操作静默失败。
@@ -114,8 +117,11 @@ class DatabaseService:
 
     def _get_conn(self) -> sqlite3.Connection:
         """获取当前线程的复用连接（连接池）。"""
-        tid = threading.get_ident()
         current_thread = threading.current_thread()
+        cached = getattr(self._conn_local, "entry", None)
+        if cached and cached[0] is current_thread:
+            return cached[1]
+        tid = threading.get_ident()
         with self._conns_lock:
             # worker 线程结束后清理其连接，避免长期运行时连接表只增不减。
             dead = [
@@ -143,6 +149,7 @@ class DatabaseService:
             if conn is None:
                 conn = self._create_conn()
                 self._conns[tid] = (current_thread, conn)
+            self._conn_local.entry = (current_thread, conn)
             return conn
 
     @contextmanager
@@ -168,7 +175,7 @@ class DatabaseService:
         depth = getattr(self._transaction_local, "depth", 0)
         savepoint = f"dit_sp_{depth}"
         if depth == 0:
-            conn.execute("BEGIN")
+            conn.execute("BEGIN IMMEDIATE")
         else:
             conn.execute(f"SAVEPOINT {savepoint}")
         self._transaction_local.depth = depth + 1
@@ -432,6 +439,7 @@ class DatabaseService:
                 conn.close()
             except sqlite3.Error:
                 pass
+        self._conn_local.entry = None
 
     def close_current_thread(self):
         """关闭当前线程的连接，供长任务线程在退出前显式调用。"""
@@ -1434,6 +1442,10 @@ class DatabaseService:
         """批量添加素材资产"""
         return self.assets.create_batch(assets)
 
+    def update_media_assets_metadata_batch(self, updates: list[dict]) -> int:
+        """Batch metadata updates without per-asset audit and FTS work."""
+        return self.assets.update_metadata_batch(updates)
+
     def get_media_assets(
         self,
         project_id: str,
@@ -1845,41 +1857,37 @@ class DatabaseService:
     def get_project_stats(self, project_id: str) -> dict:
         """获取项目统计信息"""
         with self._connection() as conn:
-            asset_count = conn.execute(
-                "SELECT COUNT(*) FROM media_assets WHERE project_id = ?", (project_id,)
-            ).fetchone()[0]
-
-            log_count = conn.execute(
-                "SELECT COUNT(*) FROM shooting_logs WHERE project_id = ?", (project_id,)
-            ).fetchone()[0]
-
-            total_size = conn.execute(
-                "SELECT COALESCE(SUM(file_size), 0) FROM media_assets WHERE project_id = ?",
+            row = conn.execute(
+                "SELECT COUNT(*) AS asset_count, COALESCE(SUM(file_size), 0) AS total_size, "
+                "SUM(CASE WHEN backup_locations != '' THEN 1 ELSE 0 END) AS backed_up_count, "
+                "SUM(CASE WHEN log_id IS NOT NULL THEN 1 ELSE 0 END) AS linked_asset_count "
+                "FROM media_assets WHERE project_id = ?",
                 (project_id,),
-            ).fetchone()[0]
-
-            backup_job_count = conn.execute(
-                "SELECT COUNT(*) FROM backup_jobs WHERE project_id = ?", (project_id,)
-            ).fetchone()[0]
-
-            backed_up_count = conn.execute(
-                "SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND backup_locations != ''",
-                (project_id,),
-            ).fetchone()[0]
-
-            linked_asset_count = conn.execute(
-                "SELECT COUNT(*) FROM media_assets WHERE project_id = ? AND log_id IS NOT NULL",
-                (project_id,),
-            ).fetchone()[0]
-
+            ).fetchone()
+            log_count, backup_job_count = conn.execute(
+                "SELECT (SELECT COUNT(*) FROM shooting_logs WHERE project_id = ?), "
+                "(SELECT COUNT(*) FROM backup_jobs WHERE project_id = ?)",
+                (project_id, project_id),
+            ).fetchone()
             return {
-                "asset_count": asset_count,
+                "asset_count": row["asset_count"],
                 "log_count": log_count,
-                "total_size": total_size,
+                "total_size": row["total_size"],
                 "backup_job_count": backup_job_count,
-                "backed_up_count": backed_up_count,
-                "linked_asset_count": linked_asset_count,
+                "backed_up_count": row["backed_up_count"] or 0,
+                "linked_asset_count": row["linked_asset_count"] or 0,
             }
+
+    def optimize_after_bulk_write(self, *, truncate_wal: bool = False) -> None:
+        """Run bounded SQLite maintenance after a long write-heavy job."""
+        try:
+            with self._connection() as conn:
+                conn.execute("PRAGMA optimize")
+                if self.journal_mode == "WAL":
+                    mode = "TRUNCATE" if truncate_wal else "PASSIVE"
+                    conn.execute(f"PRAGMA wal_checkpoint({mode})")
+        except sqlite3.Error as exc:
+            logger.warning(f"SQLite 批量任务后维护失败: {exc}")
 
     # ===== 操作审计日志 =====
 
@@ -2122,6 +2130,12 @@ class DatabaseService:
             project_id: 若提供则只返回该项目的备份；None 返回全部
         """
         return self.backup_jobs.list_all(project_id)
+
+    def get_backup_job_summaries(
+        self, project_id: str | None = None, limit: int = 100
+    ) -> list[dict]:
+        """List backup history metadata without loading file-level state."""
+        return self.backup_jobs.list_summary(project_id, limit)
 
     def add_backup_location_to_assets(
         self, file_paths: list[str], target_path: str, project_id: str | None = None

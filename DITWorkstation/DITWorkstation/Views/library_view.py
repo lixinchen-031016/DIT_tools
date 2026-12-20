@@ -124,6 +124,11 @@ _COL_RATING = 6
 _COL_STATUS = 9
 
 
+def _missing_ids_for_page(records):
+    """Check only the visible page so a search never stats the whole project."""
+    return [asset_id for asset_id, path in records if not path or not Path(path).exists()]
+
+
 class _BatchExifWorker(QThread):
     """批量重新读取 EXIF 的后台线程"""
 
@@ -147,6 +152,7 @@ class _BatchExifWorker(QThread):
     def run(self):
         total = self._total
         success = 0
+        pending_updates = []
         try:
             for i, asset in enumerate(
                 self._db_service.iter_project_assets(self._project_id), 1
@@ -206,23 +212,30 @@ class _BatchExifWorker(QThread):
                             update_fields["date_taken"] = metadata.date_taken
 
                     if update_fields:
-                        ok = self._db_service.update_media_asset(
-                            asset.asset_id, **update_fields
+                        pending_updates.append(
+                            {"asset_id": asset.asset_id, **update_fields}
                         )
-                        if ok:
-                            success += 1
-                            self.progress.emit(i, total, f"已更新：{asset.file_name}")
-                        else:
-                            self.progress.emit(i, total, f"更新失败：{asset.file_name}")
-                    else:
+                        if i % 25 == 0 or i == total:
+                            self.progress.emit(i, total, f"已读取：{asset.file_name}")
+                        if len(pending_updates) >= 500:
+                            success += self._flush_updates(pending_updates)
+                            pending_updates.clear()
+                    elif i % 25 == 0 or i == total:
                         self.progress.emit(i, total, f"无元数据：{asset.file_name}")
                 except Exception as e:
                     # 单个文件异常不中断整体流程
-                    self.progress.emit(i, total, f"出错：{e}")
+                    if i % 25 == 0 or i == total:
+                        self.progress.emit(i, total, f"出错：{e}")
 
+            success += self._flush_updates(pending_updates)
             self.finished_batch.emit(success, total)
         except Exception as e:
             self.error.emit(str(e))
+
+    def _flush_updates(self, updates):
+        if not updates:
+            return 0
+        return self._db_service.update_media_assets_metadata_batch(updates)
 
 
 class DuplicateResultsDialog(QDialog):
@@ -1264,8 +1277,8 @@ class LibraryView(RefreshOnShowView):
                     self.asset_table.selectRow(row)
                     self._pending_focus_asset_id = None
                     break
-        if project_id and self._page == 0:
-            self._start_missing_file_scan(project_id)
+        if project_id:
+            self._start_missing_file_scan(project_id, assets=self._assets)
 
         self._start_pending_search()
 
@@ -1421,9 +1434,17 @@ class LibraryView(RefreshOnShowView):
 
     # ===================== 文件存在性与项目联动 =====================
 
-    def _start_missing_file_scan(self, project_id: str, for_cleanup: bool = False):
+    def _start_missing_file_scan(
+        self, project_id: str, for_cleanup: bool = False, assets=None
+    ):
         generation = self._missing_scan_generation
-        worker = WorkerThread(self.db_service.get_missing_file_asset_ids, project_id)
+        if for_cleanup or assets is None:
+            worker = WorkerThread(
+                self.db_service.get_missing_file_asset_ids, project_id
+            )
+        else:
+            records = [(asset.asset_id, asset.file_path) for asset in assets]
+            worker = WorkerThread(_missing_ids_for_page, records)
         worker._missing_project_id = project_id
         worker._missing_generation = generation
         worker._missing_for_cleanup = for_cleanup

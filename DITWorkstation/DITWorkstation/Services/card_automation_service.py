@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 
+from DITWorkstation.App import config
 from DITWorkstation.Models import BackupTemplate
 from DITWorkstation.Services.backup_service import BackupService
 from DITWorkstation.Services.media_import_service import MediaImportService
@@ -70,6 +71,7 @@ class CardAutomationService:
 
         files = self.backup_service.scan_source(source_path)
         paths = [item["path"] for item in files]
+        media_paths = [path for path in paths if config.is_media_file(path)]
         result = {
             "source_path": source_path,
             "files": len(paths),
@@ -117,7 +119,7 @@ class CardAutomationService:
             elif step == STEP_IMPORT:
                 result["import"] = self.import_service.import_assets(
                     project_id=project_id,
-                    file_paths=paths,
+                    file_paths=media_paths,
                     compute_checksum=True,
                     read_metadata=True,
                     copy_to_workspace=False,

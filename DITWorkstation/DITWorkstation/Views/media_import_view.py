@@ -1,11 +1,20 @@
 """媒体导入页面"""
 
 import hashlib
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import QDateTime, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QDateTime,
+    QModelIndex,
+    Qt,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,12 +24,13 @@ from PySide6.QtWidgets import (
     QDialog,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +49,7 @@ from DITWorkstation.Utils import (
     format_size,
     get_db_service,
     get_thumbnail_service,
+    is_network_or_synced_path,
     is_writable_directory,
     logger,
     open_in_file_manager,
@@ -66,7 +77,104 @@ from DITWorkstation.Views.Widgets.empty_state import (
 )
 from DITWorkstation.Views.Widgets.error_dialog import show_error
 from DITWorkstation.Views.Widgets.status_panel import StatusPanel
-from DITWorkstation.Views.Widgets.table_factory import make_table
+
+
+class ScanFileTableModel(QAbstractTableModel):
+    """On demand table rendering for large scan results."""
+
+    selection_changed = Signal()
+    headers = ("导入", "文件名", "类型", "大小", "修改时间", "路径")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.records: list[tuple[str, int, float, str]] = []
+        self.checked = bytearray()
+        self.checked_count = 0
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.records)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal and 0 <= section < 6:
+            return self.headers[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self.records):
+            return None
+        path, size, mtime, type_label = self.records[index.row()]
+        column = index.column()
+        if role == Qt.CheckStateRole and column == 0:
+            return Qt.Checked if self.checked[index.row()] else Qt.Unchecked
+        if role == Qt.UserRole and column == 0:
+            return path
+        if role != Qt.DisplayRole:
+            return None
+        if column == 1:
+            return Path(path).name
+        if column == 2:
+            return type_label
+        if column == 3:
+            return format_size(size)
+        if column == 4:
+            return datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+        if column == 5:
+            return str(Path(path).parent)
+        return None
+
+    def flags(self, index):
+        flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+        if index.isValid() and index.column() == 0:
+            flags |= Qt.ItemIsUserCheckable
+        return flags
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if role != Qt.CheckStateRole or not index.isValid() or index.column() != 0:
+            return False
+        checked = int(value == Qt.Checked)
+        previous = self.checked[index.row()]
+        self.checked[index.row()] = checked
+        if checked != previous:
+            self.checked_count += 1 if checked else -1
+        self.dataChanged.emit(index, index, [Qt.CheckStateRole])
+        self.selection_changed.emit()
+        return True
+
+    def replace_records(self, records):
+        self.beginResetModel()
+        self.records = records
+        self.checked = bytearray(b"\x01") * len(records)
+        self.checked_count = len(records)
+        self.endResetModel()
+        self.selection_changed.emit()
+
+    def selected_paths(self):
+        return [record[0] for i, record in enumerate(self.records) if self.checked[i]]
+
+    def set_all_checked(self, checked):
+        self.checked = bytearray([int(checked)]) * len(self.records)
+        self.checked_count = len(self.records) if checked else 0
+        if self.records:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self.records) - 1, 0),
+                [Qt.CheckStateRole],
+            )
+        self.selection_changed.emit()
+
+    def invert_checked(self):
+        self.checked = bytearray(1 - state for state in self.checked)
+        self.checked_count = len(self.records) - self.checked_count
+        if self.records:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self.records) - 1, 0),
+                [Qt.CheckStateRole],
+            )
+        self.selection_changed.emit()
 
 
 class MediaImportView(RefreshOnShowView):
@@ -88,14 +196,18 @@ class MediaImportView(RefreshOnShowView):
         self._scan_vm = TaskViewModel(self, task_store=self.db_service)
         self._scan_vm.finished.connect(self._on_scan_finished)
         self._scan_vm.error.connect(self._on_scan_error)
+        self._scan_vm.progress.connect(self._on_scan_progress)
         self._cancel_requested = False
         # 扫描得到的全部文件（含 stat 信息），时间筛选时在此列表上过滤，
         # 避免每次调整时间范围都重新扫描存储卡。
         self._all_scanned_files: list[Path] = []
         self._scan_metadata: dict[str, tuple[int, float]] = {}
-        self._display_generation = 0
         self.thumbnail_service = get_thumbnail_service()
         self._preview_key = ""  # 当前预览的缓存键
+        self._time_filter_timer = QTimer(self)
+        self._time_filter_timer.setSingleShot(True)
+        self._time_filter_timer.setInterval(150)
+        self._time_filter_timer.timeout.connect(self._apply_time_filter)
         self._setup_ui()
         self._preview_ready.connect(self._on_preview_ready)
         self.thumbnail_service.thumbnail_ready.connect(self._preview_ready)
@@ -154,7 +266,7 @@ class MediaImportView(RefreshOnShowView):
         source_row = QHBoxLayout()
         self.source_edit = QLineEdit()
         self.source_edit.setPlaceholderText("选择要导入的文件夹...")
-        self.source_edit.setReadOnly(True)
+        self.source_edit.setReadOnly(False)
         browse_btn = QPushButton("浏览…")
         browse_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
         browse_btn.clicked.connect(self._select_folder)
@@ -189,6 +301,11 @@ class MediaImportView(RefreshOnShowView):
         self.scan_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
         self.scan_btn.clicked.connect(self._scan_folder)
         scan_row.addWidget(self.scan_btn)
+        self.cancel_scan_btn = QPushButton("取消扫描")
+        self.cancel_scan_btn.setStyleSheet(SECONDARY_BUTTON_QSS)
+        self.cancel_scan_btn.setEnabled(False)
+        self.cancel_scan_btn.clicked.connect(self._cancel_scan)
+        scan_row.addWidget(self.cancel_scan_btn)
         source_layout.addLayout(scan_row)
 
         # 按时间筛选：影视拍摄常跨多天，用户可能只想导入某天的素材。
@@ -208,7 +325,7 @@ class MediaImportView(RefreshOnShowView):
         self.start_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.start_time_edit.setCalendarPopup(True)
         self.start_time_edit.setEnabled(False)
-        self.start_time_edit.dateTimeChanged.connect(self._apply_time_filter)
+        self.start_time_edit.dateTimeChanged.connect(self._schedule_time_filter)
         time_row.addWidget(self.start_time_edit)
 
         time_row.addWidget(QLabel("至"))
@@ -217,7 +334,7 @@ class MediaImportView(RefreshOnShowView):
         self.end_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.end_time_edit.setCalendarPopup(True)
         self.end_time_edit.setEnabled(False)
-        self.end_time_edit.dateTimeChanged.connect(self._apply_time_filter)
+        self.end_time_edit.dateTimeChanged.connect(self._schedule_time_filter)
         time_row.addWidget(self.end_time_edit)
 
         # 快捷按钮：今天 / 最近7天 / 清除范围
@@ -265,17 +382,26 @@ class MediaImportView(RefreshOnShowView):
         select_row.addWidget(self.selected_label)
         files_layout.addLayout(select_row)
 
-        self.files_table = make_table(
-            ["导入", "文件名", "类型", "大小", "修改时间", "路径"],
-            sortable=True,
-            resize_to_contents_cols=[0, 1, 2, 3],
-        )
+        self.files_table = QTableView()
+        self.files_model = ScanFileTableModel(self.files_table)
+        self.files_table.setModel(self.files_model)
+        self.files_table.setSortingEnabled(False)
+        self.files_table.verticalHeader().setVisible(False)
+        self.files_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.files_table.setColumnWidth(0, 56)
+        for column, width in ((1, 190), (2, 100), (3, 100), (4, 130)):
+            self.files_table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.Fixed
+            )
+            self.files_table.setColumnWidth(column, width)
+        self.files_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         # 双击打开所在目录
         self.files_table.doubleClicked.connect(self._on_file_double_clicked)
         # 行选中变化 → 刷新缩略图预览
-        self.files_table.itemSelectionChanged.connect(self._on_selection_changed)
-        # 勾选状态变化 → 更新已选计数
-        self.files_table.itemChanged.connect(self._on_item_changed)
+        self.files_table.selectionModel().selectionChanged.connect(
+            self._on_selection_changed
+        )
+        self.files_model.selection_changed.connect(self._update_selected_label)
         # 右键菜单：打开目录 / 复制路径
         self.files_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.files_table.customContextMenuRequested.connect(self._on_files_context_menu)
@@ -672,6 +798,7 @@ class MediaImportView(RefreshOnShowView):
         if self._scan_vm.is_running():
             return
         self.scan_btn.setEnabled(False)
+        self.cancel_scan_btn.setEnabled(True)
         self.status_banner.set_status("info", "正在扫描源目录…")
         self._scan_vm.start(
             self._scan_media_folder,
@@ -680,41 +807,58 @@ class MediaImportView(RefreshOnShowView):
             self.include_images.isChecked(),
             self.include_videos.isChecked(),
             self.include_raw.isChecked(),
+            inject_progress=True,
+            inject_cancel_check=True,
             task_name="扫描媒体目录",
         )
 
+    def _cancel_scan(self):
+        if self._scan_vm.is_running():
+            self._scan_vm.cancel()
+            self.status_banner.set_status("warning", "正在取消扫描…")
+
     def _scan_media_folder(
-        self, folder, recursive, include_images, include_videos, include_raw
+        self,
+        folder,
+        recursive,
+        include_images,
+        include_videos,
+        include_raw,
+        cancel_check=None,
+        progress_callback=None,
     ):
-        files = self.import_service.scan_media_folder(
+        risky_source, risk_reason = is_network_or_synced_path(folder)
+        files, metadata = self.import_service.scan_media_folder_with_metadata(
             folder,
             recursive=recursive,
             include_images=include_images,
             include_videos=include_videos,
             include_raw=include_raw,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
         )
-        metadata = {}
         total_size = 0
-        available_files = []
         for file_path in files:
-            try:
-                stat = file_path.stat()
-            except OSError:
-                continue
-            metadata[str(file_path)] = (stat.st_size, stat.st_mtime)
-            total_size += stat.st_size
-            available_files.append(file_path)
-        return available_files, metadata, total_size
+            if cancel_check and cancel_check():
+                raise InterruptedError("文件扫描已取消")
+            total_size += metadata.get(str(file_path), (0, 0.0))[0]
+        return files, metadata, total_size, risk_reason if risky_source else ""
+
+    @Slot(str, float, str)
+    def _on_scan_progress(self, _target, _fraction, message):
+        self.status_banner.set_status("info", f"正在扫描源目录… {message}")
 
     @Slot(object)
     def _on_scan_finished(self, result):
-        files, self._scan_metadata, total_size = result
+        files, self._scan_metadata, total_size, risk_reason = result
         self.scan_btn.setEnabled(True)
+        self.cancel_scan_btn.setEnabled(False)
         self._all_scanned_files = files
         self._apply_time_filter()
         self.status_banner.set_status(
-            "success",
-            f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}",
+            "warning" if risk_reason else "success",
+            f"扫描完成：发现 {len(files)} 个媒体文件，总大小 {format_size(total_size)}"
+            + (f"。源目录位于{risk_reason}，读取可能触发云端下载或网络等待。" if risk_reason else ""),
         )
         self._log(
             f"扫描完成: 发现 {len(files)} 个媒体文件, 总大小 {format_size(total_size)}"
@@ -723,6 +867,10 @@ class MediaImportView(RefreshOnShowView):
     @Slot(str)
     def _on_scan_error(self, error):
         self.scan_btn.setEnabled(True)
+        self.cancel_scan_btn.setEnabled(False)
+        if "取消" in error:
+            self.status_banner.set_status("warning", "扫描已取消")
+            return
         self.status_banner.set_status("error", f"扫描失败: {error}")
         show_error(title="扫描错误", description=error, details=error, parent=self)
         self._log(f"扫描失败: {error}")
@@ -760,14 +908,15 @@ class MediaImportView(RefreshOnShowView):
         if self.time_filter_check.isChecked():
             start = cast(datetime, self.start_time_edit.dateTime().toPython())
             end = cast(datetime, self.end_time_edit.dateTime().toPython())
+            start_timestamp = start.timestamp()
+            end_timestamp = end.timestamp()
             filtered = []
             for f in self._all_scanned_files:
                 metadata = self._scan_metadata.get(str(f))
                 if metadata is None:
                     filtered.append(f)
                     continue
-                mtime = datetime.fromtimestamp(metadata[1])
-                if start <= mtime <= end:
+                if start_timestamp <= metadata[1] <= end_timestamp:
                     filtered.append(f)
             self._display_files(filtered)
             self.files_label.setText(
@@ -780,9 +929,10 @@ class MediaImportView(RefreshOnShowView):
 
         self._update_selected_label()
 
+    def _schedule_time_filter(self):
+        self._time_filter_timer.start()
+
     def _display_files(self, files):
-        self._display_generation += 1
-        generation = self._display_generation
         type_map = {
             "image": "🖼️ 图片",
             "video": "🎬 视频",
@@ -790,7 +940,7 @@ class MediaImportView(RefreshOnShowView):
             "audio": "🎵 音频",
             "other": "📄 其他",
         }
-        rows = []
+        rows: list[tuple[str, int, float, str]] = []
         for file_path in files:
             metadata = self._scan_metadata.get(str(file_path))
             if metadata is None:
@@ -799,118 +949,46 @@ class MediaImportView(RefreshOnShowView):
             asset_type = self.import_service.classify_media_type(str(file_path))
             rows.append(
                 (
-                    file_path,
+                    str(file_path),
                     size,
                     mtime,
                     type_map.get(asset_type.value, asset_type.value),
                 )
             )
 
-        self.files_table.setSortingEnabled(False)
-        self.files_table.blockSignals(True)
-        self.files_table.setRowCount(len(rows))
+        self.files_model.replace_records(rows)
         sync_empty_state(self.files_table)
 
-        def add_chunk(start):
-            if generation != self._display_generation:
-                return
-            end = min(start + 200, len(rows))
-            for row, (file_path, size, mtime, type_label) in enumerate(
-                rows[start:end], start=start
-            ):
-                check_item = QTableWidgetItem()
-                check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                check_item.setCheckState(Qt.Checked)
-                check_item.setData(Qt.UserRole, str(file_path))
-                self.files_table.setItem(row, 0, check_item)
-                self.files_table.setItem(row, 1, QTableWidgetItem(file_path.name))
-                self.files_table.setItem(row, 2, QTableWidgetItem(type_label))
-                self.files_table.setItem(row, 3, QTableWidgetItem(format_size(size)))
-                mtime_item = QTableWidgetItem(
-                    datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-                )
-                mtime_item.setData(Qt.UserRole, mtime)
-                self.files_table.setItem(row, 4, mtime_item)
-                self.files_table.setItem(
-                    row, 5, QTableWidgetItem(str(file_path.parent))
-                )
-            if end < len(rows):
-                QTimer.singleShot(0, lambda: add_chunk(end))
-                return
-            self.files_table.blockSignals(False)
-            self.files_table.setSortingEnabled(True)
-            self._update_selected_label()
-
-        add_chunk(0)
-
     def _selected_files(self) -> list:
-        """返回勾选的文件路径列表（按当前表格顺序）。"""
-        paths = []
-        for row in range(self.files_table.rowCount()):
-            item = self.files_table.item(row, 0)
-            if item is None:
-                continue
-            if item.checkState() == Qt.Checked:
-                path = item.data(Qt.UserRole)
-                if path:
-                    paths.append(path)
-        return paths
+        """返回模型中勾选的文件路径。"""
+        return self.files_model.selected_paths()
 
     def _set_all_checked(self, checked: bool):
         """全选 / 全不选"""
-        self.files_table.blockSignals(True)
-        try:
-            for row in range(self.files_table.rowCount()):
-                item = self.files_table.item(row, 0)
-                if item is not None:
-                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
-        finally:
-            self.files_table.blockSignals(False)
-        self._update_selected_label()
+        self.files_model.set_all_checked(checked)
 
     def _invert_selection(self):
         """反选：勾选/取消勾选互换"""
-        self.files_table.blockSignals(True)
-        try:
-            for row in range(self.files_table.rowCount()):
-                item = self.files_table.item(row, 0)
-                if item is None:
-                    continue
-                new_state = (
-                    Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
-                )
-                item.setCheckState(new_state)
-        finally:
-            self.files_table.blockSignals(False)
-        self._update_selected_label()
+        self.files_model.invert_checked()
 
     def _update_selected_label(self):
         """更新已选计数与导入按钮可用状态。"""
-        total = self.files_table.rowCount()
-        selected = len(self._selected_files())
+        total = len(self.files_model.records)
+        selected = self.files_model.checked_count
         self.selected_label.setText(f"已选 {selected} / {total}")
         self.import_btn.setEnabled(selected > 0 and self.current_project is not None)
-
-    def _on_item_changed(self, item):
-        """勾选状态变化时刷新计数（避免排序时误触发）。"""
-        if item is not None and item.column() == 0:
-            self._update_selected_label()
 
     def _on_selection_changed(self):
         """行选中变化 → 请求缩略图预览。"""
         index = self.files_table.currentIndex()
         if not index.isValid():
             return
-        check_item = self.files_table.item(index.row(), 0)
-        name_item = self.files_table.item(index.row(), 1)
-        if check_item is None or name_item is None:
+        if index.row() >= len(self.files_model.records):
             return
-        file_path = check_item.data(Qt.UserRole) or ""
-        if not file_path:
-            return
+        file_path = self.files_model.records[index.row()][0]
         self._preview_key = hashlib.md5(file_path.encode("utf-8")).hexdigest()
         self.preview_label.setText("生成缩略图中…")
-        self.preview_info.setText(name_item.text())
+        self.preview_info.setText(Path(file_path).name)
         asset_type = self.import_service.classify_media_type(file_path).value
         pix = self.thumbnail_service.get_thumbnail(
             self._preview_key, file_path, asset_type, SIZE_LARGE
@@ -931,16 +1009,12 @@ class MediaImportView(RefreshOnShowView):
         )
 
     def _on_file_double_clicked(self, index):
-        """双击待导入文件 → 打开所在目录（通过表格单元格文本定位，避免排序后行号错位）"""
+        """双击待导入文件 → 打开所在目录。"""
         if not index.isValid():
             return
-        row = index.row()
-        check_item = self.files_table.item(row, 0)
-        if check_item is None:
+        if index.row() >= len(self.files_model.records):
             return
-        path = check_item.data(Qt.UserRole) or ""
-        if not path:
-            return
+        path = self.files_model.records[index.row()][0]
         open_in_file_manager(path)
 
     def _on_files_context_menu(self, pos):
@@ -948,13 +1022,9 @@ class MediaImportView(RefreshOnShowView):
         index = self.files_table.indexAt(pos)
         if not index.isValid():
             return
-        row = index.row()
-        check_item = self.files_table.item(row, 0)
-        if check_item is None:
+        if index.row() >= len(self.files_model.records):
             return
-        path = check_item.data(Qt.UserRole) or ""
-        if not path:
-            return
+        path = self.files_model.records[index.row()][0]
         menu = QMenu(self)
         action_open = menu.addAction("打开所在目录")
         action_copy = menu.addAction("复制文件路径")
@@ -990,6 +1060,52 @@ class MediaImportView(RefreshOnShowView):
             workspace_dir = str(
                 resolve_project_directory(ws.path, self.current_project.name)
             )
+
+            source_root = Path(self.source_edit.text()).expanduser()
+            target_root = Path(workspace_dir).expanduser()
+            try:
+                if target_root.absolute().is_relative_to(source_root.absolute()):
+                    QMessageBox.warning(
+                        self,
+                        "目标目录无效",
+                        "复制目标位于源目录中。请把目标目录移到源目录之外。",
+                    )
+                    return
+            except OSError:
+                pass
+            selected_size = sum(
+                record[1]
+                for index, record in enumerate(self.files_model.records)
+                if self.files_model.checked[index]
+            )
+            selected_oversized = any(
+                record[1] > 4 * 1024**3 - 1
+                for index, record in enumerate(self.files_model.records)
+                if self.files_model.checked[index]
+            )
+            try:
+                from DITWorkstation.Services.backup_service import BackupService
+
+                if BackupService._is_fat32_path(str(target_root)) and selected_oversized:
+                    QMessageBox.warning(
+                        self,
+                        "文件系统限制",
+                        "目标卷使用 FAT32，无法保存大于 4 GiB 的单个文件。",
+                    )
+                    return
+            except OSError:
+                pass
+            try:
+                usage_path = target_root if target_root.exists() else target_root.parent
+                if shutil.disk_usage(usage_path).free < selected_size:
+                    QMessageBox.warning(
+                        self,
+                        "空间不足",
+                        f"目标剩余空间不足。需要 {format_size(selected_size)}。",
+                    )
+                    return
+            except OSError as exc:
+                self._log(f"无法预检目标剩余空间: {exc}")
 
             # 覆盖确认：检查目标目录中是否已存在同名文件（两种模式共用）
             try:
@@ -1033,6 +1149,7 @@ class MediaImportView(RefreshOnShowView):
             compute_checksum=self.checksum_check.isChecked(),
             copy_to_workspace=copy_to_workspace,
             workspace_dir=workspace_dir,
+            source_root=self.source_edit.text(),
             log_id=log_id,
             scene=scene,
             shot=shot,
@@ -1125,6 +1242,7 @@ class MediaImportView(RefreshOnShowView):
                 self._log(f"  失败: {d['path']} - {d.get('error', '未知错误')}")
 
         name_mappings = result.get("name_mappings") or []
+        name_mapping_count = result.get("name_mapping_count", len(name_mappings))
         if name_mappings:
             for mapping in name_mappings[:20]:
                 self._log(
@@ -1134,7 +1252,7 @@ class MediaImportView(RefreshOnShowView):
                 )
             self.status_banner.set_status(
                 "warning",
-                f"导入完成：{len(name_mappings)} 个文件名已按跨平台规则映射/去重"
+                f"导入完成：{name_mapping_count} 个文件名已按跨平台规则映射/去重"
                 "（详情见日志）",
             )
 
@@ -1147,7 +1265,7 @@ class MediaImportView(RefreshOnShowView):
         msg_box.setWindowTitle("导入已取消" if cancelled else "导入完成")
         summary = "导入已取消，已完成文件的结果如下：" if cancelled else "导入完成！"
         mapping_note = (
-            f"\n文件名映射/去重: {len(name_mappings)} 个" if name_mappings else ""
+            f"\n文件名映射/去重: {name_mapping_count} 个" if name_mapping_count else ""
         )
         msg_box.setText(
             f"{summary}\n\n成功: {imported} 个\n跳过: {skipped} 个\n失败: {failed} 个"

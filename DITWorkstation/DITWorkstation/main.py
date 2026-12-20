@@ -146,6 +146,11 @@ def main():
     )
 
     app = QApplication(sys.argv)
+    from DITWorkstation.Utils.common import flush_debounced_settings
+
+    about_to_quit = getattr(app, "aboutToQuit", None)
+    if about_to_quit is not None:
+        about_to_quit.connect(flush_debounced_settings)
     app.setApplicationName("DIT工作站")
     app.setOrganizationName("DITWorkstation")
     app.setApplicationVersion(APP_VERSION)

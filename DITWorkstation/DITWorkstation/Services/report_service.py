@@ -197,7 +197,7 @@ class ReportService:
                     verified=bool(raw.get("verified", False)),
                     error_message=raw.get("error_message", ""),
                     failed_files=list(raw.get("failed_files", [])),
-                    pending_files=list(raw.get("pending_files", [])),
+                    pending_files=set(raw.get("pending_files", [])),
                 )
             )
         try:

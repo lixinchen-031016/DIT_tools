@@ -31,7 +31,6 @@ from DITWorkstation.Utils import (
     get_checksum_service,
     logger,
     now_local,
-    scan_files,
 )
 from DITWorkstation.Utils.common import (
     contained_path,
@@ -44,6 +43,9 @@ from DITWorkstation.Utils.common import (
 
 #: FAT32 单文件大小上限（4 GiB - 1 字节）
 _FAT32_MAX_FILE_BYTES = 4 * 1024**3 - 1
+_BACKUP_VERIFY_POOL = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="dit-backup-verify"
+)
 
 
 class BackupService:
@@ -92,8 +94,9 @@ class BackupService:
                 }
             )
         else:
-            for item in scan_files(source, strict=True):
-                stat = item.stat()
+            from DITWorkstation.Utils.scanner import iter_scan_file_stats
+
+            for item, stat in iter_scan_file_stats(source, strict=True):
                 files.append(
                     {
                         "path": str(item),
@@ -110,6 +113,8 @@ class BackupService:
         # 同名冲突的去重后缀与清单顺序在各平台保持一致（映射可复现）。
         files.sort(key=lambda item: item["relative"])
         seen: set[str] = set()
+        mapping_count = 0
+        mapping_samples = []
         for item_info in files:
             original_rel = item_info["relative"]
             mapped_parts: list[str] = []
@@ -147,10 +152,11 @@ class BackupService:
                     "reasons": sorted(reasons) or ["data_safety"],
                 }
                 item_info["name_mapping"] = info
-                logger.warning(
-                    "备份文件名跨平台映射: "
-                    f"{original_rel} -> {mapped_rel}（{', '.join(info['reasons'])}）"
-                )
+                mapping_count += 1
+                if len(mapping_samples) < 10:
+                    mapping_samples.append(info)
+        if mapping_count:
+            logger.warning(f"备份文件名跨平台映射 {mapping_count} 个，示例: {mapping_samples}")
         return files
 
     @staticmethod
@@ -286,24 +292,38 @@ class BackupService:
                     return ""
                 return fs_name.value.lower()
             if sys.platform == "darwin":
-                target = str(Path(path).resolve())
-                result = subprocess.run(
-                    ["mount"], capture_output=True, text=True, timeout=3, check=False
-                )
-                best_mount = ""
-                best_type = ""
-                for line in result.stdout.splitlines():
-                    if " on " not in line or not line.rstrip().endswith(")"):
-                        continue
-                    _dev, rest = line.split(" on ", 1)
-                    mount_point, tail = rest.rsplit(" (", 1)
-                    fs_type = tail.rstrip(")").split(",", 1)[0].strip().lower()
-                    mp = mount_point.rstrip("/") or "/"
-                    if target == mp or target.startswith(mp.rstrip("/") + "/"):
-                        if len(mp) > len(best_mount):
-                            best_mount, best_type = mp, fs_type
-                return best_type
-            target = str(Path(path).resolve())
+                import ctypes
+
+                class _StatFS(ctypes.Structure):
+                    _fields_ = [
+                        ("f_bsize", ctypes.c_int32),
+                        ("f_iosize", ctypes.c_int32),
+                        ("f_blocks", ctypes.c_uint64),
+                        ("f_bfree", ctypes.c_uint64),
+                        ("f_bavail", ctypes.c_int64),
+                        ("f_files", ctypes.c_uint64),
+                        ("f_ffree", ctypes.c_uint64),
+                        ("f_fsid", ctypes.c_int32 * 2),
+                        ("f_owner", ctypes.c_uint32),
+                        ("f_type", ctypes.c_uint32),
+                        ("f_flags", ctypes.c_uint32),
+                        ("f_fssubtype", ctypes.c_uint32),
+                        ("f_fstypename", ctypes.c_char * 16),
+                        ("f_mntonname", ctypes.c_char * 1024),
+                        ("f_mntfromname", ctypes.c_char * 1024),
+                        ("f_flags_ext", ctypes.c_uint32),
+                        ("f_reserved", ctypes.c_uint32 * 7),
+                    ]
+
+                result = _StatFS()
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+                statfs = libc.statfs
+                statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_StatFS)]
+                statfs.restype = ctypes.c_int
+                if statfs(os.fsencode(path), ctypes.byref(result)) != 0:
+                    return ""
+                return result.f_fstypename.decode("ascii", errors="ignore").lower()
+            target = os.path.normpath(str(path))
             best_mount, best_type = "", ""
             try:
                 with open("/proc/mounts", encoding="utf-8") as handle:
@@ -630,9 +650,9 @@ class BackupService:
             return job
 
         for target in job.targets:
-            target.pending_files = [
+            target.pending_files = {
                 f.get("relative", Path(f["path"]).name) for f in files
-            ]
+            }
             target.failed_files = []
             target.status = CopyStatus.PENDING
             target.verified = True
@@ -662,7 +682,10 @@ class BackupService:
                 files, job.algorithm, progress_callback
             )
 
-        return self._finalize_and_persist(job, files, project_id)
+        result = self._finalize_and_persist(job, files, project_id)
+        if self.db_service is not None:
+            self.db_service.optimize_after_bulk_write()
+        return result
 
     def _reread_verify_source(
         self,
@@ -766,7 +789,7 @@ class BackupService:
                     failed_files=list(
                         failed_by_target.get(t["path"], t.get("failed_files", []))
                     ),
-                    pending_files=list(t.get("pending_files", [])),
+                    pending_files=set(t.get("pending_files", [])),
                     copy_states=dict(t.get("copy_states", {})),
                     copy_identities=dict(t.get("copy_identities", {})),
                 )
@@ -859,9 +882,9 @@ class BackupService:
                     continue
                 failed_files.append(item)
             target.failed_files = list(missing)
-            target.pending_files = [
+            target.pending_files = {
                 f.get("relative", Path(f["path"]).name) for f in failed_files
-            ]
+            }
             target.error_message = ""
             if missing:
                 target.error_message = (
@@ -1178,38 +1201,40 @@ class BackupService:
             stage_verified: dict[str, bool] = {}
             existing_verified: dict[str, bool] = {}
             if verify and checksum is not None:
-                with ThreadPoolExecutor(max_workers=min(4, len(staging))) as executor:
-                    future_checks = {}
-                    for target_path, (staged, destination, exists) in staging.items():
-                        if write_errors.get(str(staged)) is not None:
-                            continue
-                        future = executor.submit(
-                            self.checksum_service.verify_file,
-                            str(staged),
-                            checksum.hash_value,
-                            algorithm,
-                            cancel_check=self._is_cancelled,
-                        )
-                        future_checks[future] = (target_path, "staging")
-                        if exists:
-                            existing_future = executor.submit(
-                                self.checksum_service.verify_file,
-                                str(destination),
-                                checksum.hash_value,
-                                algorithm,
-                                cancel_check=self._is_cancelled,
-                            )
-                            future_checks[existing_future] = (target_path, "existing")
-                    for future in as_completed(future_checks):
-                        target_path, kind = future_checks[future]
-                        try:
-                            verified = future.result()
-                        except (OSError, ValueError, InterruptedError):
-                            verified = False
-                        if kind == "staging":
-                            stage_verified[target_path] = verified
-                        else:
-                            existing_verified[target_path] = verified
+                existing_checks = {
+                    _BACKUP_VERIFY_POOL.submit(
+                        self.checksum_service.verify_file,
+                        str(destination),
+                        checksum.hash_value,
+                        algorithm,
+                        cancel_check=self._is_cancelled,
+                    ): target_path
+                    for target_path, (staged, destination, exists) in staging.items()
+                    if exists and write_errors.get(str(staged)) is None
+                }
+                for future in as_completed(existing_checks):
+                    try:
+                        existing_verified[existing_checks[future]] = future.result()
+                    except (OSError, ValueError, InterruptedError):
+                        existing_verified[existing_checks[future]] = False
+
+                stage_checks = {
+                    _BACKUP_VERIFY_POOL.submit(
+                        self.checksum_service.verify_file,
+                        str(staged),
+                        checksum.hash_value,
+                        algorithm,
+                        cancel_check=self._is_cancelled,
+                    ): target_path
+                    for target_path, (staged, _destination, _exists) in staging.items()
+                    if write_errors.get(str(staged)) is None
+                    and not existing_verified.get(target_path, False)
+                }
+                for future in as_completed(stage_checks):
+                    try:
+                        stage_verified[stage_checks[future]] = future.result()
+                    except (OSError, ValueError, InterruptedError):
+                        stage_verified[stage_checks[future]] = False
 
             for target_path, (staged, destination, exists) in staging.items():
                 target = next(item for item in targets if item.path == target_path)
@@ -1352,7 +1377,7 @@ class BackupService:
                         list(target.failed_files) + list(target.pending_files)
                     )
                 )
-                target.pending_files = []
+                target.pending_files = set()
                 if target.status == CopyStatus.CANCELLED:
                     target.status = CopyStatus.FAILED
                 if not target.error_message:

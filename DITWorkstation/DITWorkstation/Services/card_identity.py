@@ -13,6 +13,7 @@
 """
 
 import hashlib
+import os
 from pathlib import Path
 
 from DITWorkstation.App import config
@@ -29,11 +30,14 @@ def media_files_in_top_level(
         return []
     names: list[str] = []
     try:
-        for entry in root.iterdir():
-            if entry.is_file() and config.is_media_file(entry.name):
-                names.append(entry.name)
-                if len(names) >= limit:
-                    break
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) and config.is_media_file(
+                    entry.name
+                ):
+                    names.append(entry.name)
+                    if len(names) >= limit:
+                        break
     except (OSError, PermissionError):
         pass
     return sorted(names)
@@ -44,12 +48,14 @@ def key_directories(root: Path) -> list[str]:
     if not root.is_dir():
         return []
     try:
-        return sorted(
-            e.name
-            for e in root.iterdir()
-            if e.is_dir()
-            and e.name.upper() in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT", "MISC")
-        )
+        with os.scandir(root) as entries:
+            return sorted(
+                entry.name
+                for entry in entries
+                if entry.name.upper()
+                in ("DCIM", "AVCHD", "PRIVATE", "M4ROOT", "MISC")
+                and entry.is_dir(follow_symlinks=False)
+            )
     except (OSError, PermissionError):
         return []
 
@@ -78,7 +84,7 @@ def is_fingerprint_processed(fingerprint: str) -> bool:
 
 def mark_fingerprint_processed(fingerprint: str) -> None:
     """记录指纹到已处理列表（最多保留 50 条，防止无限增长）。"""
-    from DITWorkstation.Utils import save_app_settings
+    from DITWorkstation.Utils.common import save_app_settings_debounced
 
     if not fingerprint:
         return
@@ -87,7 +93,9 @@ def mark_fingerprint_processed(fingerprint: str) -> None:
         return
     current.append(fingerprint)
     config.processed_card_fingerprints = current[-50:]
-    save_app_settings(processed_card_fingerprints=config.processed_card_fingerprints)
+    save_app_settings_debounced(
+        processed_card_fingerprints=config.processed_card_fingerprints
+    )
 
 
 # ===== 擦除保护状态 =====
@@ -109,7 +117,7 @@ def get_card_state(fingerprint: str) -> str:
 
 def mark_card_state(fingerprint: str, state: str) -> None:
     """记录卡的擦除保护状态（最多保留 50 条，防止无限增长）。"""
-    from DITWorkstation.Utils import save_app_settings
+    from DITWorkstation.Utils.common import save_app_settings_debounced
 
     if not fingerprint or state not in (CARD_VERIFIED, CARD_PENDING, CARD_FAILED):
         return
@@ -120,12 +128,12 @@ def mark_card_state(fingerprint: str, state: str) -> None:
         recent_keys = list(states)[-_MAX_CARD_STATES:]
         states = {k: states[k] for k in recent_keys}
     config.card_verification_states = states
-    save_app_settings(card_verification_states=states)
+    save_app_settings_debounced(card_verification_states=states)
 
 
-def card_wipe_warning(path: str) -> str | None:
+def card_wipe_warning(path: str, fingerprint: str | None = None) -> str | None:
     """计算卡的擦除风险提示；已验证备份返回 None，否则返回警告文案。"""
-    state = get_card_state(compute_card_fingerprint(path))
+    state = get_card_state(fingerprint or compute_card_fingerprint(path))
     if state == CARD_VERIFIED:
         return None
     if state == CARD_PENDING:
@@ -197,13 +205,15 @@ class CardBatchQueue:
     def busy(self) -> bool:
         return self._in_flight is not None
 
-    def enqueue(self, path: str) -> bool:
+    def enqueue(self, path: str, fingerprint: str | None = None) -> bool:
         """入队；若内容指纹已处理过且开启去重，则不入队。返回是否真正入队。"""
         if not path or path in self._queue:
             return False
         if self._in_flight == path:
             return False
-        if self._dedupe and is_fingerprint_processed(compute_card_fingerprint(path)):
+        if self._dedupe and is_fingerprint_processed(
+            fingerprint or compute_card_fingerprint(path)
+        ):
             return False
         self._queue.append(path)
         if self._in_flight is None:

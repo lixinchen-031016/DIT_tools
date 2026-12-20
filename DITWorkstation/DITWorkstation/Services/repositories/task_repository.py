@@ -114,7 +114,7 @@ class TaskRepository(BaseRepository):
                 "SELECT task_id, ROW_NUMBER() OVER ("
                 "PARTITION BY project_id ORDER BY created_at DESC, rowid DESC"
                 ") AS row_number FROM task_history"
-                ") WHERE row_number > ?"
+                ") WHERE row_number > ? LIMIT 1000"
                 ")",
                 (limit,),
             )

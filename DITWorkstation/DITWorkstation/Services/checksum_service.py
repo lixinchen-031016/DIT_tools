@@ -3,6 +3,7 @@
 import hashlib
 import os
 import queue
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -268,6 +269,13 @@ class ChecksumService:
 
         bytes_read = 0
         with open(path, "rb") as f:
+            if sys.platform == "darwin" and file_size >= 1024**3:
+                try:
+                    import fcntl
+
+                    fcntl.fcntl(f.fileno(), getattr(fcntl, "F_NOCACHE", 48), 1)
+                except (OSError, AttributeError):
+                    pass
             while True:
                 if cancel_check and cancel_check():
                     raise InterruptedError("操作已取消")
@@ -363,6 +371,7 @@ class ChecksumService:
         progress_callback: Callable[[str, float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         queue_depth: int = 4,
+        fsync: bool = True,
     ) -> tuple[FileChecksum, dict[str, str | None]]:
         with DEVICE_QUOTAS.acquire(
             [src_path, *destinations], cancel_check=cancel_check
@@ -374,6 +383,7 @@ class ChecksumService:
                 progress_callback,
                 cancel_check,
                 queue_depth,
+                fsync,
             )
 
     def _copy_file_with_checksum_to_targets_unlocked(
@@ -384,6 +394,7 @@ class ChecksumService:
         progress_callback: Callable[[str, float], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         queue_depth: int = 4,
+        fsync: bool = True,
     ) -> tuple[FileChecksum, dict[str, str | None]]:
         """从源文件读取一次并向有界目标队列分发相同数据块。"""
         source = Path(src_path)
@@ -424,7 +435,8 @@ class ChecksumService:
                             failed = True
                     if not failed:
                         output.flush()
-                        os.fsync(output.fileno())
+                        if fsync:
+                            os.fsync(output.fileno())
             except OSError as exc:
                 with error_lock:
                     errors[destination] = str(exc)

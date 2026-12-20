@@ -25,6 +25,9 @@ def ensure_macos_packaged_path() -> list[str]:
     if platform.system() != "Darwin" or not getattr(sys, "frozen", False):
         return []
     current = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    bundled_dir = getattr(sys, "_MEIPASS", "")
+    if bundled_dir:
+        current.insert(0, bundled_dir)
     existing = set(current)
     added = [path for path in _MACOS_HOMEBREW_BIN_DIRS if path not in existing]
     if not added:
@@ -328,6 +331,8 @@ class AppConfig:
         """实际缩略图缓存目录（未单独设置时跟随数据库目录）。"""
         if self.thumbnail_cache_dir:
             return self.thumbnail_cache_dir
+        if platform.system() == "Darwin" and getattr(sys, "frozen", False):
+            return Path.home() / "Library" / "Caches" / "DITWorkstation" / "thumbnails"
         return self.effective_db_dir / "thumbnails"
 
     @property

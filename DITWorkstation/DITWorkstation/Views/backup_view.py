@@ -595,7 +595,7 @@ class BackupView(RefreshOnShowView):
     def _load_backup_history(self):
         """加载备份作业历史（最近 20 条），供断点续传 / 重试选择。"""
         try:
-            jobs = self.db_service.get_backup_jobs()
+            jobs = self.db_service.get_backup_job_summaries(limit=20)
         except Exception as e:
             self._log(f"加载备份历史失败: {e}")
             return
@@ -609,14 +609,13 @@ class BackupView(RefreshOnShowView):
         for raw in jobs[:20]:
             row = self.history_table.rowCount()
             self.history_table.insertRow(row)
-            failed_total = sum(len(t.get("failed_files", [])) for t in raw["targets"])
             values = [
-                raw["created_at"].strftime("%m-%d %H:%M"),
+                str(raw["created_at"])[:16].replace("T", " "),
                 raw["project_id"] or "—",
                 raw["source_path"],
-                str(len(raw["targets"])),
+                str(raw.get("target_count", 0)),
                 status_text.get(raw["status"], raw["status"]),
-                str(failed_total),
+                str(raw.get("failed_count", 0)),
             ]
             for col, text in enumerate(values):
                 item = QTableWidgetItem(str(text))

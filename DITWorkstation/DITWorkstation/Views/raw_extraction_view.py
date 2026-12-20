@@ -1,17 +1,18 @@
 """JPG筛选后RAW提取页面"""
 
-from PySide6.QtCore import QTimer, Signal, Slot
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -41,7 +42,44 @@ from DITWorkstation.Views.Widgets.empty_state import (
 )
 from DITWorkstation.Views.Widgets.error_dialog import show_error
 from DITWorkstation.Views.Widgets.status_panel import StatusPanel
-from DITWorkstation.Views.Widgets.table_factory import make_table
+
+
+class RawMatchTableModel(QAbstractTableModel):
+    headers = ("JPG文件", "匹配RAW", "状态")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.matches = []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.matches)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 3
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.headers[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.matches):
+            return None
+        jpg, raw = self.matches[index.row()]
+        if role == Qt.ForegroundRole and index.column() == 2:
+            return QColor(COLOR.SUCCESS if raw else COLOR.DANGER)
+        if role != Qt.DisplayRole:
+            return None
+        if index.column() == 0:
+            return jpg.name
+        if index.column() == 1:
+            return raw.name if raw else "-"
+        return "已匹配" if raw else "未找到"
+
+    def set_matches(self, matches):
+        self.beginResetModel()
+        self.matches = matches
+        self.endResetModel()
 
 
 class RawExtractionView(RefreshOnShowView):
@@ -204,7 +242,20 @@ class RawExtractionView(RefreshOnShowView):
         result_group = QGroupBox("匹配结果")
         result_layout = QVBoxLayout(result_group)
 
-        self.result_table = make_table(["JPG文件", "匹配RAW", "状态"])
+        self.result_table = QTableView()
+        self.result_model = RawMatchTableModel(self.result_table)
+        self.result_table.setModel(self.result_model)
+        self.result_table.verticalHeader().setVisible(False)
+        self.result_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.Stretch
+        )
+        self.result_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.Stretch
+        )
+        self.result_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.Fixed
+        )
+        self.result_table.setColumnWidth(2, 100)
         self.result_table.setMinimumHeight(120)
         result_layout.addWidget(self.result_table)
         attach_empty_state(
@@ -272,42 +323,14 @@ class RawExtractionView(RefreshOnShowView):
     def _on_match_scan_finished(self, matches):
         self.scan_btn.setEnabled(True)
         self._last_matches = matches
-        self._match_render_generation += 1
-        generation = self._match_render_generation
-        self.result_table.setSortingEnabled(False)
-        self.result_table.setRowCount(len(matches))
+        self.result_model.set_matches(matches)
         sync_empty_state(self.result_table)
         matched_count = sum(1 for _jpg, raw in matches if raw)
-
-        def render_chunk(start):
-            if generation != self._match_render_generation:
-                return
-            end = min(start + 200, len(matches))
-            for row, (jpg, raw) in enumerate(matches[start:end], start=start):
-                self.result_table.setItem(row, 0, QTableWidgetItem(jpg.name))
-                if raw:
-                    self.result_table.setItem(row, 1, QTableWidgetItem(raw.name))
-                    self.result_table.setItem(
-                        row, 2, self._make_status_item("已匹配", COLOR.SUCCESS)
-                    )
-                else:
-                    self.result_table.setItem(row, 1, QTableWidgetItem("-"))
-                    self.result_table.setItem(
-                        row, 2, self._make_status_item("未找到", COLOR.DANGER)
-                    )
-            if end < len(matches):
-                QTimer.singleShot(0, lambda: render_chunk(end))
-                return
-            self.result_table.setSortingEnabled(True)
-            self.match_label.setText(
-                f"共 {len(matches)} 个JPG文件，成功匹配 {matched_count} 个RAW文件"
-            )
-            self.extract_btn.setEnabled(matched_count > 0)
-            self.status_label.setText(
-                f"扫描完成: {matched_count}/{len(matches)} 匹配成功"
-            )
-
-        render_chunk(0)
+        self.match_label.setText(
+            f"共 {len(matches)} 个JPG文件，成功匹配 {matched_count} 个RAW文件"
+        )
+        self.extract_btn.setEnabled(matched_count > 0)
+        self.status_label.setText(f"扫描完成: {matched_count}/{len(matches)} 匹配成功")
 
     @Slot(str)
     def _on_match_scan_error(self, error):
@@ -379,13 +402,6 @@ class RawExtractionView(RefreshOnShowView):
         self.service.cancel()
         self.cancel_btn.setEnabled(False)
         self.status_label.setText("正在取消...")
-
-    @staticmethod
-    def _make_status_item(text: str, color) -> QTableWidgetItem:
-        """构造状态列单元格：纯文字 + 语义色（§5.4 状态不用 emoji）。"""
-        item = QTableWidgetItem(text)
-        item.setForeground(QColor(color))
-        return item
 
     @Slot(object)
     def _on_finished(self, result):

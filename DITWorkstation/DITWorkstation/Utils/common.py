@@ -323,6 +323,10 @@ def is_network_or_synced_path(path) -> tuple[bool, str]:
                 # DRIVE_REMOTE = 4
                 if ctypes.windll.kernel32.GetDriveTypeW(f"{drive}\\") == 4:
                     return True, "网络映射盘"
+    elif sys.platform == "darwin":
+        fs_type = _darwin_filesystem_type(str(resolved))
+        if fs_type in {"smbfs", "nfs", "afpfs", "webdav"}:
+            return True, f"macOS 网络卷（{fs_type}）"
 
     sync_roots: list[tuple[Path, str]] = []
     for env_key, label in (
@@ -359,6 +363,60 @@ def is_network_or_synced_path(path) -> tuple[bool, str]:
         if _is_path_under(resolved, resolved_root):
             return True, f"{label} 同步目录"
     return False, ""
+
+
+def _darwin_filesystem_type(path: str) -> str:
+    """Read the mounted filesystem type through statfs without spawning mount."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        import ctypes
+
+        class StatFS(ctypes.Structure):
+            _fields_ = [
+                ("f_bsize", ctypes.c_int32),
+                ("f_iosize", ctypes.c_int32),
+                ("f_blocks", ctypes.c_uint64),
+                ("f_bfree", ctypes.c_uint64),
+                ("f_bavail", ctypes.c_int64),
+                ("f_files", ctypes.c_uint64),
+                ("f_ffree", ctypes.c_uint64),
+                ("f_fsid", ctypes.c_int32 * 2),
+                ("f_owner", ctypes.c_uint32),
+                ("f_type", ctypes.c_uint32),
+                ("f_flags", ctypes.c_uint32),
+                ("f_fssubtype", ctypes.c_uint32),
+                ("f_fstypename", ctypes.c_char * 16),
+                ("f_mntonname", ctypes.c_char * 1024),
+                ("f_mntfromname", ctypes.c_char * 1024),
+                ("f_flags_ext", ctypes.c_uint32),
+                ("f_reserved", ctypes.c_uint32 * 7),
+            ]
+
+        result = StatFS()
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        statfs = libc.statfs
+        statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
+        statfs.restype = ctypes.c_int
+        if statfs(os.fsencode(path), ctypes.byref(result)) == 0:
+            return result.f_fstypename.decode("ascii", errors="ignore").lower()
+    except (AttributeError, OSError, ValueError):
+        pass
+    return ""
+
+
+def is_cloud_placeholder(path: str | Path, item_stat=None) -> bool:
+    """Recognize hydrated-on-demand files without reading their contents."""
+    candidate = Path(path)
+    if sys.platform == "darwin" and candidate.name.endswith(".icloud"):
+        return True
+    if os.name != "nt":
+        return False
+    attributes = getattr(item_stat, "st_file_attributes", 0)
+    recall_flags = getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_OPEN", 0x00040000) | getattr(
+        stat, "FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS", 0x00400000
+    )
+    return bool(attributes & recall_flags)
 
 
 def ensure_directory(path: str) -> bool:
@@ -428,8 +486,11 @@ def normalize_path(file_path: str) -> str:
 
 
 def path_key(file_path: str | Path) -> str:
-    """DB 路径比较键：规范化路径后按平台 normcase（Windows 忽略大小写）。"""
-    return os.path.normcase(normalize_path(str(file_path)))
+    """数据库路径比较键，统一 Unicode，并匹配常见不区分大小写卷。"""
+    normalized = os.path.normcase(normalize_path(str(file_path)))
+    if sys.platform == "darwin":
+        return normalized.casefold()
+    return normalized
 
 
 def get_file_stem(file_path: str) -> str:
@@ -481,6 +542,10 @@ _POSITIVE_INT_CONFIG_FIELDS = {
 _settings_load_issue: str | None = None
 #: 最近一次设置载入/导入时被忽略的配置项提示（供 UI 展示）
 _settings_warnings: list[str] = []
+_settings_debounce_lock = threading.Lock()
+_settings_debounce_timer: threading.Timer | None = None
+_settings_pending: dict[str, object] = {}
+_recent_paths_cache: dict[str, list[str]] = {}
 
 
 def get_last_settings_warnings() -> list[str]:
@@ -679,6 +744,42 @@ def _save_settings(settings: dict) -> bool:
         return False
 
 
+def save_app_settings_debounced(**updates) -> None:
+    """Merge frequent state updates and write settings off the UI thread."""
+    global _settings_debounce_timer
+    with _settings_debounce_lock:
+        current = _settings_pending.get(_APP_SETTINGS_KEY)
+        app_config = dict(current) if isinstance(current, dict) else {}
+        app_config.update(updates)
+        _settings_pending[_APP_SETTINGS_KEY] = app_config
+        if _settings_debounce_timer is not None:
+            _settings_debounce_timer.cancel()
+        _settings_debounce_timer = threading.Timer(0.35, flush_debounced_settings)
+        _settings_debounce_timer.daemon = True
+        _settings_debounce_timer.start()
+
+
+def flush_debounced_settings() -> None:
+    """Flush queued recent-path and card-state updates safely."""
+    global _settings_debounce_timer
+    with _settings_debounce_lock:
+        updates = dict(_settings_pending)
+        _settings_pending.clear()
+        _settings_debounce_timer = None
+    if not updates:
+        return
+    settings = _load_settings()
+    for key, value in updates.items():
+        if key == _APP_SETTINGS_KEY and isinstance(value, dict):
+            current = settings.get(key)
+            app_config = dict(current) if isinstance(current, dict) else {}
+            app_config.update(value)
+            settings[key] = app_config
+        else:
+            settings[key] = value
+    _save_settings(settings)
+
+
 def _merge_settings(current: dict, imported: dict) -> dict:
     """Deep-merge settings envelopes without discarding unknown future sections."""
     merged = dict(current)
@@ -741,17 +842,23 @@ def add_recent_path(path: str, category: str = "default"):
     """
     if not path:
         return
-    settings = _load_settings()
     key = f"{_RECENT_PATHS_KEY}_{category}"
-    paths = settings.get(key, [])
-    # 去重并移到最前
-    if path in paths:
-        paths.remove(path)
-    paths.insert(0, path)
-    # 保留最多 _MAX_RECENT 条
-    paths = paths[:_MAX_RECENT]
-    settings[key] = paths
-    _save_settings(settings)
+    global _settings_debounce_timer
+    with _settings_debounce_lock:
+        if key not in _recent_paths_cache:
+            settings = _load_settings()
+            _recent_paths_cache[key] = list(settings.get(key, []))
+        paths = _recent_paths_cache[key]
+        if path in paths:
+            paths.remove(path)
+        paths.insert(0, path)
+        _recent_paths_cache[key] = paths[:_MAX_RECENT]
+        _settings_pending[key] = list(_recent_paths_cache[key])
+        if _settings_debounce_timer is not None:
+            _settings_debounce_timer.cancel()
+        _settings_debounce_timer = threading.Timer(0.35, flush_debounced_settings)
+        _settings_debounce_timer.daemon = True
+        _settings_debounce_timer.start()
 
 
 def get_recent_paths(category: str = "default") -> list:
@@ -763,9 +870,12 @@ def get_recent_paths(category: str = "default") -> list:
     Returns:
         最近路径字符串列表（最近使用的在最前），无记录时返回空列表
     """
-    settings = _load_settings()
     key = f"{_RECENT_PATHS_KEY}_{category}"
-    return settings.get(key, [])
+    with _settings_debounce_lock:
+        if key not in _recent_paths_cache:
+            settings = _load_settings()
+            _recent_paths_cache[key] = list(settings.get(key, []))
+        return list(_recent_paths_cache[key])
 
 
 def clear_recent_paths(category: str = "default") -> int:
@@ -773,16 +883,39 @@ def clear_recent_paths(category: str = "default") -> int:
 
     category 为 "all" 时清空全部类别的记录。
     """
+    global _settings_debounce_timer
     settings = _load_settings()
     if category == "all":
-        keys = [k for k in settings if k.startswith(f"{_RECENT_PATHS_KEY}_")]
-        count = sum(len(settings.get(k, [])) for k in keys)
+        keys = {k for k in settings if k.startswith(f"{_RECENT_PATHS_KEY}_")}
+        with _settings_debounce_lock:
+            keys.update(_recent_paths_cache)
+            count = 0
+            for key in keys:
+                value = _recent_paths_cache.get(key, settings.get(key, []))
+                count += len(value) if isinstance(value, list) else 0
         for k in keys:
             settings.pop(k, None)
     else:
         key = f"{_RECENT_PATHS_KEY}_{category}"
-        count = len(settings.get(key, []))
+        with _settings_debounce_lock:
+            value = _recent_paths_cache.get(key, settings.get(key, []))
+            count = len(value) if isinstance(value, list) else 0
         settings.pop(key, None)
+        keys = [key]
+    with _settings_debounce_lock:
+        for key in keys:
+            _recent_paths_cache[key] = []
+            _settings_pending.pop(key, None)
+        if _settings_debounce_timer is not None:
+            _settings_debounce_timer.cancel()
+        if _settings_pending:
+            _settings_debounce_timer = threading.Timer(
+                0.35, flush_debounced_settings
+            )
+            _settings_debounce_timer.daemon = True
+            _settings_debounce_timer.start()
+        else:
+            _settings_debounce_timer = None
     _save_settings(settings)
     return count
 
@@ -790,11 +923,50 @@ def clear_recent_paths(category: str = "default") -> int:
 def count_recent_paths() -> int:
     """统计所有类别最近路径记录的总条数。"""
     settings = _load_settings()
-    return sum(
-        len(v)
-        for k, v in settings.items()
-        if k.startswith(f"{_RECENT_PATHS_KEY}_") and isinstance(v, list)
-    )
+    with _settings_debounce_lock:
+        for key, value in _recent_paths_cache.items():
+            settings[key] = list(value)
+        for key, value in _settings_pending.items():
+            if key.startswith(f"{_RECENT_PATHS_KEY}_"):
+                settings[key] = value
+        return sum(
+            len(value)
+            for key, value in settings.items()
+            if key.startswith(f"{_RECENT_PATHS_KEY}_") and isinstance(value, list)
+        )
+
+
+def begin_user_activity():
+    """Prevent macOS App Nap while a user-started worker is active."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import subprocess
+
+        return subprocess.Popen(
+            ["caffeinate", "-i"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        logger.debug(f"无法启动 caffeinate: {exc}")
+        return None
+
+
+def end_user_activity(process) -> None:
+    """Stop the short-lived App Nap guard associated with one worker."""
+    if process is None:
+        return
+    try:
+        process.terminate()
+        process.wait(timeout=1)
+    except Exception:
+        try:
+            process.kill()
+        except OSError:
+            pass
 
 
 # ===== 应用配置持久化 =====
@@ -812,6 +984,7 @@ def save_app_settings(**updates):
 
     只覆盖传入的键，不影响最近路径等其他配置。
     """
+    flush_debounced_settings()
     settings = _load_settings()
     cfg = settings.get(_APP_SETTINGS_KEY, {})
     if not isinstance(cfg, dict):
@@ -937,28 +1110,23 @@ def pick_directory(
     if not start_path:
         start_path = str(documents_dir())
     recent = get_recent_paths(category)
-    # 如果有最近路径，先弹出选择对话框
+    # 最近路径只作为起始位置，避免每次打开目录选择前再弹一个模态窗口。
     if recent:
-        choice = _show_recent_paths_dialog(parent, title, recent)
-        if choice == "__browse__":
-            pass  # 继续走 QFileDialog
-        elif not choice:
-            return ""  # 用户取消
-        else:
-            # 用户选了最近路径，更新 MRU 顺序后直接返回
-            add_recent_path(choice, category)
-            return choice
+        start_path = recent[0]
 
     import sys
 
     from PySide6.QtWidgets import QFileDialog
 
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
         path = QFileDialog.getExistingDirectory(
             parent,
             title,
             start_path,
-            options=QFileDialog.Option.DontUseNativeDialog,
+            options=(
+                QFileDialog.Option.DontUseNativeDialog
+                | QFileDialog.Option.DontUseCustomDirectoryIcons
+            ),
         )
     else:
         path = QFileDialog.getExistingDirectory(parent, title, start_path)
@@ -1053,6 +1221,8 @@ def _windows_select_in_explorer(path: str) -> bool:
         ole32 = ctypes.windll.ole32
         pidl = ctypes.c_void_p()
         sfgao = wintypes.ULONG()
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
         parse_display_name = shell32.SHParseDisplayName
         try:
             parse_display_name.argtypes = [

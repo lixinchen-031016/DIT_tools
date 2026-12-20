@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import datetime
+from typing import Any
 
 from DITWorkstation.Utils import logger, now_local
 from DITWorkstation.Utils.common import contained_path, local_path
@@ -14,6 +15,7 @@ class BackupJobRepository(BaseRepository):
     """Owns backup job rows; file-to-asset association remains in AssetRepository."""
 
     def save(self, job, project_id: str | None = None) -> bool:
+        snapshots = list(getattr(job, "_files_cache", []) or [])
         if project_id:
             with self._connection() as conn:
                 exists = conn.execute(
@@ -24,7 +26,7 @@ class BackupJobRepository(BaseRepository):
                 project_id = None
         targets_json = json.dumps(
             [
-                self._target_payload(target, include_files=True)
+                self._target_payload(target, include_files=not snapshots)
                 for target in job.targets
             ],
             ensure_ascii=False,
@@ -37,8 +39,7 @@ class BackupJobRepository(BaseRepository):
             ],
             ensure_ascii=False,
         )
-        snapshots = list(getattr(job, "_files_cache", []) or [])
-        snapshots_json = json.dumps(snapshots, ensure_ascii=False, default=str)
+        snapshots_json = "[]"
         try:
             with self._database._critical_transaction() as conn:
                 conn.execute(
@@ -162,7 +163,7 @@ class BackupJobRepository(BaseRepository):
         }
         if include_files:
             payload["failed_files"] = list(target.failed_files)
-            payload["pending_files"] = list(target.pending_files)
+            payload["pending_files"] = sorted(target.pending_files)
         else:
             payload["failed_files"] = []
             payload["pending_files"] = []
@@ -495,6 +496,39 @@ class BackupJobRepository(BaseRepository):
                 ).fetchall()
             return [self._deserialize_row(row, conn) for row in rows]
 
+    def list_summary(
+        self, project_id: str | None = None, limit: int = 100
+    ) -> list[dict]:
+        """Return compact backup history rows without loading file snapshots."""
+        query = (
+            "SELECT job_id, project_id, source_path, algorithm, total_files, "
+            "total_bytes, status, created_at, completed_at, "
+            "(SELECT COUNT(DISTINCT target_path) FROM backup_job_copies t "
+            "WHERE t.job_id = backup_jobs.job_id) AS target_count, "
+            "(SELECT COUNT(*) FROM backup_job_copies c "
+            "WHERE c.job_id = backup_jobs.job_id AND c.state IN ('failed','unverified')) "
+            "AS failed_count, targets_json FROM backup_jobs"
+        )
+        params: tuple = ()
+        if project_id:
+            query += " WHERE project_id = ?"
+            params = (project_id,)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params += (max(1, int(limit)),)
+        with self._connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        summaries = []
+        for row in rows:
+            summary = dict(row)
+            try:
+                summary["target_count"] = len(
+                    json.loads(summary.pop("targets_json") or "[]")
+                )
+            except (json.JSONDecodeError, TypeError):
+                summary["target_count"] = 0
+            summaries.append(summary)
+        return summaries
+
     def _deserialize_row(self, row, conn=None) -> dict:
         try:
             targets = json.loads(row["targets_json"]) if row["targets_json"] else []
@@ -515,10 +549,7 @@ class BackupJobRepository(BaseRepository):
             )
         except (json.JSONDecodeError, TypeError):
             failed = []
-        try:
-            snapshots = json.loads(row["snapshot_json"]) if row["snapshot_json"] else []
-        except (json.JSONDecodeError, TypeError):
-            snapshots = []
+        snapshots = []
         ledger_copies = []
         if conn is not None:
             file_rows = conn.execute(
@@ -542,6 +573,11 @@ class BackupJobRepository(BaseRepository):
                     }
                     for item in file_rows
                 ]
+            elif row["snapshot_json"]:
+                try:
+                    snapshots = json.loads(row["snapshot_json"])
+                except (json.JSONDecodeError, TypeError):
+                    snapshots = []
             ledger_copies = conn.execute(
                 """SELECT target_path, relative_path, state, stage_path, bytes_written,
                           checksum, error, destination_dev, destination_ino,
@@ -550,47 +586,44 @@ class BackupJobRepository(BaseRepository):
                 (row["job_id"],),
             ).fetchall()
         if ledger_copies:
-            by_target: dict[str, dict[str, list[str]]] = {}
+            by_target: dict[str, dict[str, Any]] = {}
             for copy in ledger_copies:
                 buckets = by_target.setdefault(
-                    copy["target_path"], {"pending": [], "failed": []}
+                    copy["target_path"],
+                    {
+                        "pending": [],
+                        "failed": [],
+                        "states": {},
+                        "identities": {},
+                        "completed": 0,
+                        "bytes": 0,
+                    },
                 )
                 if copy["state"] in {"pending", "writing", "written", "verified"}:
                     buckets["pending"].append(copy["relative_path"])
                 elif copy["state"] in {"failed", "unverified"}:
                     buckets["failed"].append(copy["relative_path"])
+                buckets["states"][copy["relative_path"]] = copy["state"]
+                if copy["destination_size"] is not None:
+                    buckets["identities"][copy["relative_path"]] = {
+                        "st_dev": copy["destination_dev"],
+                        "st_ino": copy["destination_ino"],
+                        "st_size": copy["destination_size"],
+                        "st_mtime_ns": copy["destination_mtime_ns"],
+                        "st_ctime_ns": copy["destination_ctime_ns"],
+                    }
+                if copy["state"] in {"committed", "unverified"}:
+                    buckets["completed"] += 1
+                    buckets["bytes"] += int(copy["bytes_written"] or 0)
             for target in targets:
                 buckets = by_target.get(target["path"])
                 if buckets is not None:
                     target["pending_files"] = buckets["pending"]
                     target["failed_files"] = buckets["failed"]
-                    target["copy_states"] = {
-                        copy["relative_path"]: copy["state"]
-                        for copy in ledger_copies
-                        if copy["target_path"] == target["path"]
-                    }
-                    target["copy_identities"] = {
-                        copy["relative_path"]: {
-                            "st_dev": copy["destination_dev"],
-                            "st_ino": copy["destination_ino"],
-                            "st_size": copy["destination_size"],
-                            "st_mtime_ns": copy["destination_mtime_ns"],
-                            "st_ctime_ns": copy["destination_ctime_ns"],
-                        }
-                        for copy in ledger_copies
-                        if copy["target_path"] == target["path"]
-                        and copy["destination_size"] is not None
-                    }
-                    completed_copies = [
-                        copy
-                        for copy in ledger_copies
-                        if copy["target_path"] == target["path"]
-                        and copy["state"] in {"committed", "unverified"}
-                    ]
-                    target["completed_files"] = len(completed_copies)
-                    target["copied_bytes"] = sum(
-                        int(copy["bytes_written"] or 0) for copy in completed_copies
-                    )
+                    target["copy_states"] = buckets["states"]
+                    target["copy_identities"] = buckets["identities"]
+                    target["completed_files"] = buckets["completed"]
+                    target["copied_bytes"] = buckets["bytes"]
             failed = [
                 {"path": path, "files": buckets["failed"]}
                 for path, buckets in by_target.items()

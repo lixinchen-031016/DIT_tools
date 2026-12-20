@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import uuid
@@ -22,7 +23,6 @@ from DITWorkstation.Utils import (
     logger,
     normalize_path,
     now_local,
-    scan_files,
 )
 from DITWorkstation.Utils.common import (
     ensure_user_writable,
@@ -31,6 +31,7 @@ from DITWorkstation.Utils.common import (
     reserve_copy_path,
     sanitize_filename,
 )
+from DITWorkstation.Utils.scanner import iter_scan_file_stats
 
 
 class MediaImportService:
@@ -78,7 +79,32 @@ class MediaImportService:
         include_videos: bool = True,
         include_raw: bool = True,
         include_audio: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str, float, str], None] | None = None,
     ) -> list[Path]:
+        files, _metadata = self.scan_media_folder_with_metadata(
+            folder,
+            recursive=recursive,
+            include_images=include_images,
+            include_videos=include_videos,
+            include_raw=include_raw,
+            include_audio=include_audio,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+        )
+        return files
+
+    def scan_media_folder_with_metadata(
+        self,
+        folder: str,
+        recursive: bool = True,
+        include_images: bool = True,
+        include_videos: bool = True,
+        include_raw: bool = True,
+        include_audio: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str, float, str], None] | None = None,
+    ) -> tuple[list[Path], dict[str, tuple[int, float]]]:
         """
         扫描文件夹中的媒体文件
 
@@ -108,12 +134,22 @@ class MediaImportService:
             extensions.extend(config.audio_extensions)
 
         if not extensions:
-            return []
+            return [], {}
 
-        media_files = scan_files(folder_path, extensions, recursive=recursive)
+        media_files = []
+        metadata = {}
+        for file_path, item_stat in iter_scan_file_stats(
+            folder_path,
+            extensions,
+            recursive=recursive,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+        ):
+            media_files.append(file_path)
+            metadata[str(file_path)] = (item_stat.st_size, item_stat.st_mtime)
 
         logger.info(f"扫描文件夹完成: {folder}, 发现 {len(media_files)} 个媒体文件")
-        return sorted(media_files)
+        return media_files, metadata
 
     def scan_multiple_folders(
         self, folders: list[str], recursive: bool = True, **kwargs
@@ -170,6 +206,7 @@ class MediaImportService:
         read_metadata: bool = True,
         copy_to_workspace: bool = False,
         workspace_dir: str | None = None,
+        source_root: str | None = None,
         log_id: str | None = None,
         scene: str = "",
         shot: str = "",
@@ -221,9 +258,40 @@ class MediaImportService:
         dedup_lock = threading.Lock()
         assets: list[MediaAsset] = []
         details: list[dict] = []
-        order = {fp: i for i, fp in enumerate(file_paths)}
+        name_mappings: list[dict] = []
+        name_mapping_count = 0
+        name_mapping_samples: list[dict] = []
         imported = skipped = failed = 0
         cancelled = False
+
+        def flush_assets() -> None:
+            nonlocal imported, failed, assets
+            if not assets:
+                return
+            batch = assets
+            assets = []
+            try:
+                inserted = self.db_service.add_media_assets_batch(batch)
+                if inserted != len(batch):
+                    raise RuntimeError("数据库批量写入数量不匹配")
+            except Exception as exc:
+                failed += len(batch)
+                imported -= len(batch)
+                error = str(exc) or "素材记录写入数据库失败"
+                for asset in batch:
+                    if asset.is_working_copy:
+                        try:
+                            Path(asset.file_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if len(details) < 200:
+                        details.append(
+                            {
+                                "path": asset.original_path or asset.file_path,
+                                "status": "failed",
+                                "error": error,
+                            }
+                        )
 
         def _import_one(file_path: str):
             """处理单个文件；返回 (status, detail_dict, asset_or_None)"""
@@ -265,7 +333,12 @@ class MediaImportService:
                             raise ValueError("复制模式需要指定工作区目录")
                         # workspace_dir 已由调用方构造为完整目标目录（含项目名），
                         # 此处只做复制，不再拼接项目名（避免重复嵌套）。
-                        dest_path = self._copy_to_workspace(path, workspace_dir)
+                        dest_path, copied_checksum = self._copy_to_workspace_with_checksum(
+                            path,
+                            workspace_dir,
+                            source_root=source_root,
+                            compute_checksum=compute_checksum,
+                        )
                         final_path = str(dest_path)
                         is_copy = True
                         original_path = str(path)
@@ -293,6 +366,11 @@ class MediaImportService:
                         scene=scene,
                         shot=shot,
                         cancel_check=cancel_check,
+                        checksum_override=(
+                            copied_checksum.hash_value
+                            if is_copy and copied_checksum is not None
+                            else None
+                        ),
                     )
                     detail: dict[str, Any] = {
                         "path": file_path,
@@ -301,11 +379,6 @@ class MediaImportService:
                     }
                     if name_mapping is not None:
                         detail["name_mapping"] = name_mapping
-                        logger.warning(
-                            "导入文件名跨平台映射: "
-                            f"{path.name} -> {dest_path.name}"
-                            f"（{', '.join(name_mapping['reasons'])}）"
-                        )
                     return ("imported", detail, asset)
                 except Exception:
                     with dedup_lock:
@@ -346,15 +419,27 @@ class MediaImportService:
                         continue
                     status, detail, asset = future.result()
                     processed += 1
-                    details.append(detail)
                     if status == "imported":
                         imported += 1
+                        if len(details) < 200:
+                            details.append(detail)
                         if asset is not None:
                             assets.append(asset)
+                            if len(assets) >= 1000:
+                                flush_assets()
+                        mapping = detail.get("name_mapping")
+                        if mapping is not None:
+                            name_mapping_count += 1
+                            if len(name_mappings) < 20:
+                                name_mappings.append(mapping)
+                            if len(name_mapping_samples) < 5:
+                                name_mapping_samples.append(mapping)
                     elif status == "skipped":
                         skipped += 1
                     elif status == "failed":
                         failed += 1
+                        if len(details) < 200:
+                            details.append(detail)
                     else:  # cancelled
                         cancelled = True
 
@@ -371,33 +456,13 @@ class MediaImportService:
                         future.cancel()
                 else:
                     submit_until_full()
+                if len(assets) >= 1000:
+                    flush_assets()
         finally:
             # 等待已开始的文件操作收敛，避免数据库批量登记先于复制任务结束。
             pool.shutdown(wait=True, cancel_futures=True)
 
-        if assets:
-            try:
-                inserted = self.db_service.add_media_assets_batch(assets)
-            except Exception as exc:
-                inserted = 0
-                insert_error = str(exc)
-            else:
-                insert_error = "素材记录写入数据库失败"
-            if inserted != len(assets):
-                failed_assets = {asset.asset_id for asset in assets}
-                for detail in details:
-                    if (
-                        detail.get("asset_id") in failed_assets
-                        or detail.get("status") == "imported"
-                    ):
-                        detail["status"] = "failed"
-                        detail["error"] = insert_error
-                failed += len(assets)
-                imported -= len(assets)
-
-        # 按输入顺序稳定输出 details（并发完成顺序与输入顺序无关）
-        details.sort(key=lambda d: order.get(d["path"], 0))
-        name_mappings = [d["name_mapping"] for d in details if d.get("name_mapping")]
+        flush_assets()
 
         result = {
             "total": total,
@@ -407,6 +472,7 @@ class MediaImportService:
             "cancelled": cancelled,
             "details": details,
             "name_mappings": name_mappings,
+            "name_mapping_count": name_mapping_count,
         }
 
         # 操作审计：记录本次导入结果（失败不影响导入本身）
@@ -414,7 +480,11 @@ class MediaImportService:
             self.db_service.record_operation(
                 "导入素材",
                 f"共 {total} 个，成功 {imported}，跳过 {skipped}，失败 {failed}"
-                + (f"，文件名映射 {len(name_mappings)} 个" if name_mappings else "")
+                + (
+                    f"，文件名映射 {name_mapping_count} 个"
+                    if name_mapping_count
+                    else ""
+                )
                 + ("，已取消" if cancelled else ""),
                 project_id=project_id,
                 status="error" if failed else "success",
@@ -425,6 +495,11 @@ class MediaImportService:
         logger.info(
             f"导入完成: 共 {total} 个, 成功 {imported} 个, 跳过 {skipped} 个, 失败 {failed} 个, 取消: {cancelled}"
         )
+        if name_mapping_count:
+            logger.warning(
+                f"导入文件名跨平台映射 {name_mapping_count} 个，示例: {name_mapping_samples}"
+            )
+        self.db_service.optimize_after_bulk_write()
         return result
 
     def _create_asset(
@@ -439,6 +514,7 @@ class MediaImportService:
         scene: str = "",
         shot: str = "",
         cancel_check: Callable[[], bool] | None = None,
+        checksum_override: str | None = None,
     ) -> MediaAsset:
         """
         创建素材资产对象
@@ -463,7 +539,9 @@ class MediaImportService:
         asset_type = self.classify_media_type(file_path)
 
         checksum_value = ""
-        if compute_checksum:
+        if compute_checksum and checksum_override is not None:
+            checksum_value = checksum_override
+        elif compute_checksum:
             checksum = self.checksum_service.compute_file_checksum(
                 file_path, ChecksumAlgorithm.XXHASH64, cancel_check=cancel_check
             )
@@ -542,7 +620,26 @@ class MediaImportService:
 
         return asset
 
-    def _copy_to_workspace(self, source_path: Path, workspace_dir: str) -> Path:
+    def _copy_to_workspace(
+        self, source_path: Path, workspace_dir: str, *, source_root: str | None = None
+    ) -> Path:
+        """Compatibility wrapper returning only the copied file path."""
+        dest_path, _checksum = self._copy_to_workspace_with_checksum(
+            source_path,
+            workspace_dir,
+            source_root=source_root,
+            compute_checksum=False,
+        )
+        return dest_path
+
+    def _copy_to_workspace_with_checksum(
+        self,
+        source_path: Path,
+        workspace_dir: str,
+        *,
+        source_root: str | None = None,
+        compute_checksum: bool = True,
+    ):
         """
         复制文件到工作区目标目录。
 
@@ -558,6 +655,13 @@ class MediaImportService:
             目标文件路径
         """
         workspace = Path(workspace_dir)
+        if source_root:
+            try:
+                relative_parent = source_path.relative_to(Path(source_root)).parent
+                if relative_parent != Path(".") and ".." not in relative_parent.parts:
+                    workspace = workspace / relative_parent
+            except ValueError:
+                pass
         dest_name = sanitize_filename(source_path.name)
         with self._copy_lock:
             # 锁内完成选名（Windows 非法/保留名先映射，冲突自动追加序号），
@@ -569,35 +673,20 @@ class MediaImportService:
                 dir=workspace, prefix=".dit-workspace-", delete=False
             ) as temporary_file:
                 staging = Path(temporary_file.name)
-            source_checksum, errors = (
-                self.checksum_service.copy_file_with_checksum_to_targets(
-                    str(source_path), [str(staging)], ChecksumAlgorithm.XXHASH64
-                )
+            source_checksum, errors = self._copy_or_clone(
+                source_path, staging, compute_checksum=compute_checksum
             )
             if errors.get(str(staging)):
                 raise OSError(errors[str(staging)])
-            if not self.checksum_service.verify_file(
-                str(staging), source_checksum.hash_value, ChecksumAlgorithm.XXHASH64
-            ):
-                raise OSError(f"工作副本校验失败: {source_path.name}")
             shutil.copystat(source_path, staging, follow_symlinks=False)
-            if os.name != "nt":
-                file_fd = os.open(staging, os.O_RDONLY)
-                try:
-                    os.fsync(file_fd)
-                finally:
-                    os.close(file_fd)
             staging.replace(dest)
-            if os.name != "nt":
-                directory_fd = os.open(workspace, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
             # 保留源文件时间及权限属性，并补当前用户写权限，
             # 避免工作区副本后续重命名/删除失败。
             ensure_user_writable(dest)
-            self.checksum_service.remember_checksum_for_path(source_checksum, str(dest))
+            if source_checksum is not None:
+                self.checksum_service.remember_checksum_for_path(
+                    source_checksum, str(dest)
+                )
         except Exception:
             # 拷贝失败时清理占位/半成品文件
             try:
@@ -608,7 +697,40 @@ class MediaImportService:
                 pass
             raise
         logger.debug(f"复制到工作区: {source_path} -> {dest}")
-        return dest
+        return dest, source_checksum
+
+    def _copy_or_clone(
+        self, source_path: Path, staging: Path, *, compute_checksum: bool = True
+    ):
+        """Use APFS clonefile when available, then fall back to streamed copying."""
+        if sys.platform == "darwin":
+            try:
+                import ctypes
+
+                staging.unlink(missing_ok=True)
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+                clonefile = libc.clonefile
+                clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+                clonefile.restype = ctypes.c_int
+                if clonefile(
+                    os.fsencode(source_path), os.fsencode(staging), 0
+                ) == 0:
+                    checksum = (
+                        self.checksum_service.compute_file_checksum(
+                            str(source_path), ChecksumAlgorithm.XXHASH64
+                        )
+                        if compute_checksum
+                        else None
+                    )
+                    return checksum, {}
+            except (OSError, AttributeError, ValueError):
+                pass
+        return self.checksum_service.copy_file_with_checksum_to_targets(
+            str(source_path),
+            [str(staging)],
+            ChecksumAlgorithm.XXHASH64,
+            fsync=False,
+        )
 
     def copy_asset_to_workspace(
         self, asset_id: str, workspace_dir: str
@@ -634,7 +756,9 @@ class MediaImportService:
 
         try:
             source_path = Path(asset.file_path)
-            dest_path = self._copy_to_workspace(source_path, workspace_dir)
+            dest_path, _checksum = self._copy_to_workspace_with_checksum(
+                source_path, workspace_dir, compute_checksum=bool(asset.checksum_value)
+            )
 
             self.db_service.update_media_asset(
                 asset_id,

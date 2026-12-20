@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
+import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+
+from DITWorkstation.Utils.common import is_cloud_placeholder
 
 #: Windows 隐藏/系统属性；非 Windows 平台不存在这些常量，取默认值即可
 _WINDOWS_HIDDEN_ATTRS = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2) | getattr(
     stat, "FILE_ATTRIBUTE_SYSTEM", 0x4
 )
+_MACOS_PACKAGE_SUFFIXES = {
+    ".app", ".framework", ".bundle", ".plugin", ".kext", ".pkg", ".mpkg",
+    ".photoslibrary", ".fcpbundle", ".imovielibrary", ".logicx", ".band",
+    ".rtfd", ".pages", ".numbers", ".key", ".xcodeproj", ".xcworkspace",
+}
 
 
 def scan_files(
@@ -23,6 +32,7 @@ def scan_files(
     cancel_check: Callable[[], bool] | None = None,
     batch_size: int = 500,
     batch_callback: Callable[[list[Path]], None] | None = None,
+    progress_callback: Callable[[str, float, str], None] | None = None,
 ) -> list[Path]:
     """扫描文件，支持扩展名过滤、取消和分批回调。
 
@@ -37,6 +47,7 @@ def scan_files(
         strict=strict,
         include_hidden=include_hidden,
         cancel_check=cancel_check,
+        progress_callback=progress_callback,
     ):
         files.append(path)
         batch.append(path)
@@ -56,6 +67,7 @@ def iter_scan_files(
     strict: bool = False,
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[str, float, str], None] | None = None,
 ) -> Iterator[Path]:
     """惰性枚举目录中的文件，避免调用方为扫描结果保留完整列表。"""
     base = Path(root)
@@ -69,14 +81,44 @@ def iter_scan_files(
         return
 
     allowed = {extension.lower() for extension in extensions} if extensions else None
-    for path in _iter_scan_paths(base, recursive, include_hidden, cancel_check, strict):
+    for path, is_file, _item_stat in _iter_scan_paths(
+        base, recursive, include_hidden, cancel_check, strict, progress_callback
+    ):
         if cancel_check and cancel_check():
             raise InterruptedError("文件扫描已取消")
-        if not _is_visible_file(path, include_hidden):
+        if not is_file:
             continue
         if allowed is not None and path.suffix.lower() not in allowed:
             continue
         yield path
+
+
+def iter_scan_file_stats(
+    root: str | Path,
+    extensions: Iterable[str] | None = None,
+    *,
+    recursive: bool = True,
+    strict: bool = False,
+    include_hidden: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[str, float, str], None] | None = None,
+):
+    """Yield each visible file with the DirEntry stat already collected."""
+    base = Path(root)
+    if not base.exists():
+        raise FileNotFoundError(f"目录不存在: {base}")
+    allowed = {extension.lower() for extension in extensions} if extensions else None
+    if base.is_file():
+        if (allowed is None or base.suffix.lower() in allowed) and (
+            include_hidden or not _is_hidden_path(base)
+        ):
+            yield base, base.stat()
+        return
+    for path, is_file, item_stat in _iter_scan_paths(
+        base, recursive, include_hidden, cancel_check, strict, progress_callback
+    ):
+        if is_file and (allowed is None or path.suffix.lower() in allowed):
+            yield path, item_stat
 
 
 def _iter_scan_paths(
@@ -85,58 +127,95 @@ def _iter_scan_paths(
     include_hidden: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     strict: bool = False,
+    progress_callback: Callable[[str, float, str], None] | None = None,
 ):
     """以可中断的 scandir 遍历返回路径，避免 rglob 卡住取消响应。"""
     pending = [base]
+    visited = 0
+    last_report = time.monotonic()
+    total_bytes = 0
     while pending:
         if cancel_check and cancel_check():
             raise InterruptedError("文件扫描已取消")
         directory = pending.pop()
         try:
-            entries = list(os.scandir(directory))
+            entries = os.scandir(directory)
         except OSError:
             # 根目录本身不可读（如 macOS TCC 拒绝访问桌面/外置卷）必须上抛，
             # 让 UI 显示权限提示；子目录不可读则按原策略跳过。
             if strict or directory == base:
                 raise
             continue
-        for entry in reversed(entries):
-            if cancel_check and cancel_check():
-                raise InterruptedError("文件扫描已取消")
-            if not include_hidden and _is_hidden_entry(entry):
-                # 隐藏目录整体跳过，避免扫描 System Volume Information 等系统目录
-                continue
-            path = Path(entry.path)
-            if strict:
-                # is_file() 在部分 Python 版本会吞掉权限错误。
-                path.stat()
-            yield path
-            if recursive:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
+        child_dirs = []
+        try:
+            with entries:
+                for entry in entries:
+                    visited += 1
+                    if visited % 512 == 0 and cancel_check and cancel_check():
+                        raise InterruptedError("文件扫描已取消")
+                    path = Path(entry.path)
+                    try:
+                        item_stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        if strict:
+                            raise
+                        continue
+                    if is_cloud_placeholder(entry.path, item_stat):
+                        continue
+                    if not include_hidden and _is_hidden_entry(entry, item_stat):
+                        continue
+                    is_dir = stat.S_ISDIR(item_stat.st_mode)
+                    is_file = stat.S_ISREG(item_stat.st_mode)
+                    if is_file:
+                        total_bytes += item_stat.st_size
+                    if (
+                        is_dir
+                        and sys.platform == "darwin"
+                        and path.suffix.lower() in _MACOS_PACKAGE_SUFFIXES
+                    ):
+                        continue
+                    if is_dir and sys.platform == "darwin" and directory == Path("/") and path.name in {
+                        "System", "Library", "private", "Applications", "dev", "Network"
+                    }:
+                        continue
+                    if is_dir and path.name in {
+                        "System Volume Information",
+                        "$RECYCLE.BIN",
+                    }:
+                        continue
+                    yield path, is_file, item_stat
+                    now = time.monotonic()
+                    if progress_callback and now - last_report >= 0.3:
+                        progress_callback(
+                            str(directory), 0.0,
+                            f"已检查 {visited:,} 项，文件数据约 {total_bytes / 1024**3:.2f} GiB",
+                        )
+                        last_report = now
+                    if recursive and is_dir:
                         if os.name == "nt" and getattr(
-                            entry.stat(follow_symlinks=False), "st_reparse_tag", 0
+                            item_stat, "st_reparse_tag", 0
                         ) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003):
                             continue
-                        pending.append(path)
-                except OSError:
-                    if strict:
-                        raise
-                    continue
+                        child_dirs.append(path)
+        except OSError:
+            if strict:
+                raise
+        pending.extend(reversed(child_dirs))
         if not recursive:
             break
 
 
-def _is_hidden_entry(entry: os.DirEntry) -> bool:
+def _is_hidden_entry(entry: os.DirEntry, item_stat=None) -> bool:
     """判断 scandir 条目是否隐藏（Unix 点前缀 / Windows 隐藏或系统属性）。"""
     if entry.name.startswith("."):
         return True
+    if sys.platform == "darwin" and getattr(item_stat, "st_flags", 0) & getattr(
+        stat, "UF_HIDDEN", 0x00008000
+    ):
+        return True
     if os.name != "nt":
         return False
-    try:
-        attributes = entry.stat(follow_symlinks=False).st_file_attributes
-    except OSError:
-        return False
+    attributes = getattr(item_stat, "st_file_attributes", 0)
     return bool(attributes & _WINDOWS_HIDDEN_ATTRS)
 
 

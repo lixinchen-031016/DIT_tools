@@ -11,6 +11,7 @@
 （``DIT_CAMERA_MAKE`` / ``DIT_CAMERA_MODEL``）。
 """
 
+import os
 from pathlib import Path
 
 from DITWorkstation.App import config
@@ -106,24 +107,32 @@ def _candidate_files(root: Path, limit: int = 20) -> list[Path]:
     """
     candidates: list[Path] = []
     try:
-        for entry in sorted(root.iterdir()):
-            if entry.is_file() and config.is_media_file(entry.name):
-                candidates.append(entry)
-                if len(candidates) >= limit:
-                    return candidates
+        dirs = []
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) and config.is_media_file(
+                    entry.name
+                ):
+                    candidates.append(Path(entry.path))
+                    if len(candidates) >= limit:
+                        return candidates
+                elif entry.is_dir(follow_symlinks=False) and len(dirs) < 32:
+                    dirs.append(Path(entry.path))
         # 逐层向下最多两层（如 DCIM/100NIKON/）
-        dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
         for _depth in range(2):
             next_dirs: list[Path] = []
             for sub in dirs:
                 try:
-                    for entry in sorted(sub.iterdir()):
-                        if entry.is_file() and config.is_media_file(entry.name):
-                            candidates.append(entry)
-                            if len(candidates) >= limit:
-                                return candidates
-                        elif entry.is_dir():
-                            next_dirs.append(entry)
+                    with os.scandir(sub) as entries:
+                        for entry in entries:
+                            if entry.is_file(follow_symlinks=False) and config.is_media_file(
+                                entry.name
+                            ):
+                                candidates.append(Path(entry.path))
+                                if len(candidates) >= limit:
+                                    return candidates
+                            elif entry.is_dir(follow_symlinks=False) and len(next_dirs) < 32:
+                                next_dirs.append(Path(entry.path))
                 except (OSError, PermissionError):
                     continue
             if not next_dirs:
