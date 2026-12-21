@@ -393,7 +393,9 @@ class MediaImportView(RefreshOnShowView):
 
     # 缩略图预览完成信号（由 ThumbnailService.thumbnail_ready 桥接）
     _preview_ready = Signal(str, QPixmap)
-    _byte_progress = Signal(int, int, float)
+    # 字节数可能超过 2^31-1（单个视频/整批素材 > 2GB），不能用 32 位 int，
+    # 否则 PySide6 转换时溢出（OverflowError）；用 object 透传 Python int 规避
+    _byte_progress = Signal(object, object, float)
     _preflight_done = Signal(object)
     _preflight_error = Signal(str)
     _scan_batch_ready = Signal(object)
@@ -1592,7 +1594,7 @@ class MediaImportView(RefreshOnShowView):
         self._update_selected_label()
         show_error(title="预检失败", description=error, details=error, parent=self)
 
-    @Slot(int, int, float)
+    @Slot(object, object, float)
     def _on_byte_progress(self, done: int, total_bytes: int, speed_mbps: float):
         if total_bytes <= 0:
             return
